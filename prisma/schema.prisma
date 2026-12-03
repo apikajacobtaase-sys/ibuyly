@@ -13,39 +13,42 @@ datasource db {
 }
 
 model User {
-  id                        String                   @id @default(cuid())
-  email                     String                   @unique
-  phone                     String?                  @unique
-  passwordHash              String                   @map("password_hash")
-  firstName                 String?                  @map("first_name")
-  lastName                  String?                  @map("last_name")
-  avatarUrl                 String?                  @map("avatar_url")
-  resetOtp                  String?                  @map("reset_otp")
-  resetOtpExpiry            DateTime?                @map("reset_otp_expiry")
-  role                      UserRole                 @default(CUSTOMER)
-  isActive                  Boolean                  @default(true) @map("is_active")
-  createdAt                 DateTime                 @default(now()) @map("created_at")
-  updatedAt                 DateTime                 @updatedAt @map("updated_at")
-  accountStatus             String                   @default("ACTIVE") @map("account_status")
-  emailVerifiedAt           DateTime?                @map("email_verified_at")
+  id                        String                    @id @default(cuid())
+  email                     String                    @unique
+  phone                     String?                   @unique
+  passwordHash              String                    @map("password_hash")
+  firstName                 String?                   @map("first_name")
+  lastName                  String?                   @map("last_name")
+  avatarUrl                 String?                   @map("avatar_url")
+  resetOtp                  String?                   @map("reset_otp")
+  resetOtpExpiry            DateTime?                 @map("reset_otp_expiry")
+  role                      UserRole                  @default(CUSTOMER)
+  additionalRoles           UserRole[]                @default([]) @map("additional_roles")
+  isActive                  Boolean                   @default(true) @map("is_active")
+  createdAt                 DateTime                  @default(now()) @map("created_at")
+  updatedAt                 DateTime                  @updatedAt @map("updated_at")
+  accountStatus             String                    @default("ACTIVE") @map("account_status")
+  emailVerifiedAt           DateTime?                 @map("email_verified_at")
   addresses                 Address[]
-  buyerConversations        Conversation[]           @relation("BuyerConversations")
-  sellerConversations       Conversation[]           @relation("SellerConversations")
+  buyerConversations        Conversation[]            @relation("BuyerConversations")
+  sellerConversations       Conversation[]            @relation("SellerConversations")
   sentMessages              Message[]
   notifications             Notification[]
-  reviewsGiven              SellerReview[]           @relation("BuyerReviews")
-  invitationsSent           AdminInvitation[]        @relation("Inviter")
-  redeemedInvitation        AdminInvitation?         @relation("InvitationRedeemer")
+  reviewsGiven              SellerReview[]            @relation("BuyerReviews")
+  invitationsSent           AdminInvitation[]         @relation("Inviter")
+  redeemedInvitation        AdminInvitation?          @relation("InvitationRedeemer")
   conciergeInteractions     ConciergeInteraction[]
   conversations             AIConversation[]
   cart                      Cart?
-  disputesRaised            Dispute[]                @relation("DisputeRaiser")
+  disputesRaised            Dispute[]                 @relation("DisputeRaiser")
   emailVerificationTokens   EmailVerificationToken[]
   orders                    Order[]
   reviews                   Review[]
   sellerApplications        SellerApplication[]
-  sellerInvitationsSent     SellerInvitation[]       @relation("SellerInvitationInviter")
-  refundOperationsInitiated RefundOperation[]        @relation("RefundInitiator")
+  sellerInvitationsSent     SellerInvitation[]        @relation("SellerInvitationInviter")
+  refundOperationsInitiated RefundOperation[]         @relation("RefundInitiator")
+  deliveryPersonnelProfile  DeliveryPersonnelProfile?
+  deliveryAssignments       DeliveryAssignment[]      @relation("DeliveryPersonnelAssignments")
   memberships               SellerMembership[]
   sellerProfile             SellerProfile?
   goals                     ShoppingGoal[]
@@ -286,34 +289,36 @@ model CartItem {
 }
 
 model Order {
-  id                String            @id @default(cuid())
-  userId            String            @map("user_id")
-  totalAmount       Decimal           @map("total_amount") @db.Decimal(10, 2)
-  deliveryFee       Decimal           @default(0) @map("delivery_fee") @db.Decimal(10, 2)
-  discountCodeId    String?           @map("discount_code_id")
-  discountAmount    Decimal           @default(0) @map("discount_amount") @db.Decimal(10, 2)
-  deliveryRecipient String?           @map("delivery_recipient")
-  deliveryPhone     String?           @map("delivery_phone")
-  deliveryRegion    String?           @map("delivery_region")
-  deliveryDistrict  String?           @map("delivery_district")
-  deliveryLocality  String?           @map("delivery_locality")
-  deliveryLandmark  String?           @map("delivery_landmark")
-  deliveryStreet    String?           @map("delivery_street")
-  status            OrderStatus       @default(PENDING)
-  paymentReference  String?           @unique @map("payment_reference")
-  shippingAddressId String?           @map("shipping_address_id")
-  createdAt         DateTime          @default(now()) @map("created_at")
-  updatedAt         DateTime          @updatedAt @map("updated_at")
-  reviews           SellerReview[]
-  disputes          Dispute[]
-  items             OrderItem[]
-  discountCode      DiscountCode?     @relation(fields: [discountCodeId], references: [id])
-  shippingAddress   Address?          @relation(fields: [shippingAddressId], references: [id])
-  user              User              @relation(fields: [userId], references: [id])
-  payment           Payment?
-  refundOperations  RefundOperation[]
-  returns           Return[]
-  shipment          Shipment?
+  id                  String               @id @default(cuid())
+  userId              String               @map("user_id")
+  totalAmount         Decimal              @map("total_amount") @db.Decimal(10, 2)
+  deliveryFee         Decimal              @default(0) @map("delivery_fee") @db.Decimal(10, 2)
+  discountCodeId      String?              @map("discount_code_id")
+  discountAmount      Decimal              @default(0) @map("discount_amount") @db.Decimal(10, 2)
+  deliveryRecipient   String?              @map("delivery_recipient")
+  deliveryPhone       String?              @map("delivery_phone")
+  deliveryRegion      String?              @map("delivery_region")
+  deliveryDistrict    String?              @map("delivery_district")
+  deliveryLocality    String?              @map("delivery_locality")
+  deliveryLandmark    String?              @map("delivery_landmark")
+  deliveryStreet      String?              @map("delivery_street")
+  status              OrderStatus          @default(PENDING)
+  paymentReference    String?              @unique @map("payment_reference")
+  shippingAddressId   String?              @map("shipping_address_id")
+  createdAt           DateTime             @default(now()) @map("created_at")
+  updatedAt           DateTime             @updatedAt @map("updated_at")
+  deliveryAssignments DeliveryAssignment[]
+  reviews             SellerReview[]
+  disputes            Dispute[]
+  items               OrderItem[]
+  discountCode        DiscountCode?        @relation(fields: [discountCodeId], references: [id])
+  shippingAddress     Address?             @relation(fields: [shippingAddressId], references: [id])
+  user                User                 @relation(fields: [userId], references: [id])
+  payment             Payment?
+  refundOperations    RefundOperation[]
+  returns             Return[]
+  shipment            Shipment?
+  codDeliveryOtp      CodDeliveryOtp?
 
   @@index([userId])
   @@map("orders")
@@ -368,6 +373,27 @@ model Payment {
 
   @@index([orderId])
   @@map("payments")
+}
+
+model CodDeliveryOtp {
+  id                String    @id @default(cuid())
+  orderId           String    @unique @map("order_id")
+  phone             String
+  codeHash          String    @map("code_hash")
+  expiresAt         DateTime  @map("expires_at")
+  attempts          Int       @default(0)
+  maxAttempts       Int       @default(5) @map("max_attempts")
+  resendCount       Int       @default(0) @map("resend_count")
+  verifiedAt        DateTime? @map("verified_at")
+  invalidatedAt     DateTime? @map("invalidated_at")
+  providerMessageId String?   @map("provider_message_id")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+  @@map("cod_delivery_otps")
 }
 
 model Shipment {
@@ -1021,11 +1047,26 @@ model Wishlist {
 
 enum UserRole {
   CUSTOMER
+  DELIVERY_PERSONNEL
   SELLER_OWNER
   SELLER_STAFF
   SUPPORT
   ADMIN
   SUPER_ADMIN
+}
+
+enum DeliveryPersonnelStatus {
+  PENDING_VERIFICATION
+  ACTIVE
+  SUSPENDED
+  INACTIVE
+}
+
+enum DeliveryAssignmentStatus {
+  ACTIVE
+  REASSIGNED
+  COMPLETED
+  CANCELLED
 }
 
 enum ContentPageStatus {
@@ -1215,4 +1256,48 @@ model FlashDeal {
   @@index([isActive, startsAt, endsAt])
   @@index([offerId])
   @@map("flash_deals")
+}
+
+model DeliveryPersonnelProfile {
+  id                  String                  @id @default(cuid())
+  userId              String                  @unique @map("user_id")
+  status              DeliveryPersonnelStatus @default(PENDING_VERIFICATION)
+  vehicleType         String?                 @map("vehicle_type")
+  vehicleRegistration String?                 @map("vehicle_registration")
+  serviceRegions      String[]                @default([]) @map("service_regions")
+  verifiedAt          DateTime?               @map("verified_at")
+  verifiedById        String?                 @map("verified_by_id")
+  suspendedAt         DateTime?               @map("suspended_at")
+  suspensionReason    String?                 @map("suspension_reason")
+  createdAt           DateTime                @default(now()) @map("created_at")
+  updatedAt           DateTime                @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([status])
+  @@map("delivery_personnel_profiles")
+}
+
+model DeliveryAssignment {
+  id                      String                   @id @default(cuid())
+  orderId                 String                   @map("order_id")
+  deliveryPersonnelUserId String                   @map("delivery_personnel_user_id")
+  assignedById            String                   @map("assigned_by_id")
+  status                  DeliveryAssignmentStatus @default(ACTIVE)
+  assignedAt              DateTime                 @default(now()) @map("assigned_at")
+  acceptedAt              DateTime?                @map("accepted_at")
+  completedAt             DateTime?                @map("completed_at")
+  endedAt                 DateTime?                @map("ended_at")
+  reason                  String?
+  createdAt               DateTime                 @default(now()) @map("created_at")
+  updatedAt               DateTime                 @updatedAt @map("updated_at")
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Restrict)
+
+  deliveryPersonnel User @relation("DeliveryPersonnelAssignments", fields: [deliveryPersonnelUserId], references: [id], onDelete: Restrict)
+
+  @@index([orderId])
+  @@index([deliveryPersonnelUserId, status])
+  @@index([assignedById])
+  @@map("delivery_assignments")
 }
