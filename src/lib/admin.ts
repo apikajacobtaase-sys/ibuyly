@@ -36,10 +36,11 @@ export async function requireAdmin(): Promise<AdminResult> {
         email: true,
         role: true,
         isActive: true,
+        accountStatus: true,
       },
     });
 
-    if (!dbUser || !dbUser.isActive) {
+    if (!dbUser || !dbUser.isActive || dbUser.accountStatus !== "ACTIVE") {
       return {
         user: null,
         error: NextResponse.json(

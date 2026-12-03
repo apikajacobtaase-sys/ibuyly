@@ -1,4 +1,4 @@
-// src/lib/auth.ts
+ // src/lib/auth.ts
 import { NextAuthOptions } from "next-auth";
 import CredentialsProvider from "next-auth/providers/credentials";
 import { db } from "@/lib/db";
@@ -47,6 +47,7 @@ export const authOptions: NextAuthOptions = {
           email: user.email,
           name: `${user.firstName || ""} ${user.lastName || ""}`.trim(),
           role: user.role,
+          additionalRoles: user.additionalRoles,
           avatarUrl: user.avatarUrl,
           firstName: user.firstName,
           lastName: user.lastName,
@@ -66,6 +67,7 @@ export const authOptions: NextAuthOptions = {
       if (typeof userId !== "string" || !userId) {
         token.id = "";
         token.role = "";
+        token.additionalRoles = [];
         token.avatarUrl = null;
         token.firstName = null;
         token.lastName = null;
@@ -77,6 +79,7 @@ export const authOptions: NextAuthOptions = {
         select: {
           id: true,
           role: true,
+          additionalRoles: true,
           isActive: true,
           accountStatus: true,
           avatarUrl: true,
@@ -92,6 +95,7 @@ export const authOptions: NextAuthOptions = {
       ) {
         token.id = "";
         token.role = "";
+        token.additionalRoles = [];
         token.avatarUrl = null;
         token.firstName = null;
         token.lastName = null;
@@ -100,6 +104,7 @@ export const authOptions: NextAuthOptions = {
 
       token.id = currentUser.id;
       token.role = currentUser.role;
+      token.additionalRoles = currentUser.additionalRoles;
       token.avatarUrl = currentUser.avatarUrl;
       token.firstName = currentUser.firstName;
       token.lastName = currentUser.lastName;
@@ -116,6 +121,12 @@ export const authOptions: NextAuthOptions = {
 
         session.user.role =
           typeof token.role === "string" ? token.role : "";
+
+        session.user.additionalRoles = Array.isArray(token.additionalRoles)
+          ? token.additionalRoles.filter(
+              (role): role is string => typeof role === "string"
+            )
+          : [];
 
         session.user.avatarUrl =
           typeof token.avatarUrl === "string" ? token.avatarUrl : null;

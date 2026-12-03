@@ -100,12 +100,13 @@ function setAdmin(role: "ADMIN" | "SUPER_ADMIN") {
     },
   });
 
-  mocks.userFindUnique.mockResolvedValue({
-    id: "admin-1",
-    email: "admin@example.com",
-    role,
-    isActive: true,
-  });
+ mocks.userFindUnique.mockResolvedValue({
+  id: "admin-1",
+  email: "admin@example.com",
+  role,
+  isActive: true,
+  accountStatus: "ACTIVE",
+});
 }
 
 describe("Admin seller application review security", () => {

@@ -1,13 +1,20 @@
- import { withAuth } from "next-auth/middleware";
+  import { withAuth } from "next-auth/middleware";
 import { NextResponse } from "next/server";
 
-const protectedRoutes = ["/checkout", "/account", "/seller", "/admin"];
+const protectedRoutes = [
+  "/checkout",
+  "/account",
+  "/seller",
+  "/admin",
+  "/delivery-personnel",
+];
 
 const protectedApiRoutes = [
   "/api/user",
   "/api/admin",
   "/api/seller",
   "/api/payments",
+  "/api/delivery-personnel",
 ];
 
 const maintenanceExemptPaths = [
@@ -31,20 +38,34 @@ export default withAuth(
   async function middleware(req) {
     const { pathname } = req.nextUrl;
     const token = req.nextauth.token;
-    const userRole = typeof token?.role === "string" ? token.role : "";
+
+    const userRole =
+      typeof token?.role === "string" ? token.role : "";
+
+    const additionalRoles = Array.isArray(token?.additionalRoles)
+      ? token.additionalRoles.filter(
+          (role): role is string => typeof role === "string"
+        )
+      : [];
+
+    const hasRole = (role: string) =>
+      userRole === role || additionalRoles.includes(role);
 
     const isAdmin = ["ADMIN", "SUPER_ADMIN"].includes(userRole);
-    const isAdminArea = matchesPath(pathname, ["/admin", "/api/admin"]);
+
+    const isAdminArea = matchesPath(pathname, [
+      "/admin",
+      "/api/admin",
+    ]);
+
     const canBypassMaintenance = isAdmin && isAdminArea;
 
-    // Maintenance checks must not interfere with authentication,
-    // payment webhooks, the maintenance page or administrator APIs.
     const isMaintenanceExempt = matchesPath(
       pathname,
       maintenanceExemptPaths
     );
 
-   if (!isMaintenanceExempt && !canBypassMaintenance) {
+    if (!isMaintenanceExempt && !canBypassMaintenance) {
       try {
         const statusUrl = new URL("/api/maintenance-status", req.url);
 
@@ -72,17 +93,19 @@ export default withAuth(
               );
             }
 
-            const maintenanceUrl = new URL("/maintenance", req.url);
-            return NextResponse.redirect(maintenanceUrl);
+            return NextResponse.redirect(
+              new URL("/maintenance", req.url)
+            );
           }
         }
       } catch (error) {
-        // Fail open if the maintenance-status service is unavailable.
-        console.error("Maintenance middleware check failed:", error);
+        console.error(
+          "Maintenance middleware check failed:",
+          error
+        );
       }
     }
 
-    // Public routes — guests and authenticated users.
     const publicPaths = [
       "/",
       "/products",
@@ -103,11 +126,25 @@ export default withAuth(
       return NextResponse.next();
     }
 
-    const isProtectedRoute = matchesPath(pathname, protectedRoutes);
-    const isProtectedApi = matchesPath(pathname, protectedApiRoutes);
+    const isProtectedRoute = matchesPath(
+      pathname,
+      protectedRoutes
+    );
+
+    const isProtectedApi = matchesPath(
+      pathname,
+      protectedApiRoutes
+    );
 
     if (isProtectedRoute || isProtectedApi) {
       if (!token) {
+        if (pathname.startsWith("/api/")) {
+          return NextResponse.json(
+            { error: "Authentication required." },
+            { status: 401 }
+          );
+        }
+
         const loginUrl = new URL("/login", req.url);
         loginUrl.searchParams.set("callbackUrl", pathname);
 
@@ -117,7 +154,12 @@ export default withAuth(
       // Administrator access.
       if (matchesPath(pathname, ["/admin", "/api/admin"])) {
         if (!["ADMIN", "SUPER_ADMIN"].includes(userRole)) {
-          return NextResponse.redirect(new URL("/", req.url));
+          return pathname.startsWith("/api/")
+            ? NextResponse.json(
+                { error: "Administrator access required." },
+                { status: 403 }
+              )
+            : NextResponse.redirect(new URL("/", req.url));
         }
       }
 
@@ -129,13 +171,35 @@ export default withAuth(
             "SELLER_STAFF",
             "ADMIN",
             "SUPER_ADMIN",
-          ].includes(userRole)
+          ].some(hasRole)
         ) {
-          return NextResponse.redirect(new URL("/", req.url));
+          return pathname.startsWith("/api/")
+            ? NextResponse.json(
+                { error: "Seller access required." },
+                { status: 403 }
+              )
+            : NextResponse.redirect(new URL("/", req.url));
         }
       }
 
-      // Account routes are available to authenticated users.
+      // Delivery personnel access.
+      if (
+        matchesPath(pathname, [
+          "/delivery-personnel",
+          "/api/delivery-personnel",
+        ])
+      ) {
+        if (!hasRole("DELIVERY_PERSONNEL")) {
+          return pathname.startsWith("/api/")
+            ? NextResponse.json(
+                { error: "Delivery personnel access required." },
+                { status: 403 }
+              )
+            : NextResponse.redirect(new URL("/", req.url));
+        }
+      }
+
+      // Account routes are available to all authenticated users.
     }
 
     return NextResponse.next();
