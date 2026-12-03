@@ -24,6 +24,7 @@ jobs:
       NEXTAUTH_SECRET: ci-test-secret-not-for-production
       NEXTAUTH_URL: http://localhost:3000
       NEXT_PUBLIC_APP_URL: http://localhost:3000
+      RESEND_API_KEY: re_123
 
     steps:
       - name: Checkout repository
