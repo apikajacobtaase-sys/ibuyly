@@ -1,4 +1,5 @@
- import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   getServerSession: vi.fn(),
@@ -11,6 +12,9 @@ const mocks = vi.hoisted(() => ({
   shipmentFindUnique: vi.fn(),
   orderUpdateMany: vi.fn(),
   auditLogCreate: vi.fn(),
+  codOtpCreate: vi.fn(),
+  codOtpUpdateMany: vi.fn(),
+  sendArkeselSms: vi.fn(),
 }));
 
 vi.mock("next-auth", () => ({
@@ -19,6 +23,10 @@ vi.mock("next-auth", () => ({
 
 vi.mock("@/lib/auth", () => ({
   authOptions: {},
+}));
+
+vi.mock("@/lib/arkesel", () => ({
+  sendArkeselSms: mocks.sendArkeselSms,
 }));
 
 vi.mock("@/lib/permissions", () => ({
@@ -30,14 +38,14 @@ vi.mock("@/lib/db", () => ({
     deliveryAssignment: {
       findMany: mocks.assignmentFindMany,
     },
+    codDeliveryOtp: {
+      updateMany: mocks.codOtpUpdateMany,
+    },
     $transaction: mocks.transaction,
   },
 }));
 
-import {
-  GET,
-  PATCH,
-} from "@/app/api/delivery-personnel/active/route";
+import { GET, PATCH } from "@/app/api/delivery-personnel/active/route";
 
 const tx = {
   deliveryAssignment: {
@@ -54,6 +62,9 @@ const tx = {
   auditLog: {
     create: mocks.auditLogCreate,
   },
+  codDeliveryOtp: {
+    create: mocks.codOtpCreate,
+  },
 };
 
 function makeRequest(body?: unknown) {
@@ -62,9 +73,7 @@ function makeRequest(body?: unknown) {
     {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      ...(body !== undefined
-        ? { body: JSON.stringify(body) }
-        : {}),
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     }
   );
 }
@@ -90,6 +99,26 @@ function makeAssignment(overrides = {}) {
       shipment: null,
     },
     ...overrides,
+  };
+}
+
+function makeCodAssignment() {
+  return {
+    id: "assignment-1",
+    orderId: "order-1",
+    order: {
+      id: "order-1",
+      status: "SHIPPED",
+      deliveryPhone: "+233200000000",
+      payment: {
+        provider: "CASH_ON_DELIVERY",
+        status: "PENDING",
+      },
+      shipment: {
+        id: "shipment-1",
+        status: "IN_TRANSIT",
+      },
+    },
   };
 }
 
@@ -138,6 +167,21 @@ describe("Delivery personnel active deliveries", () => {
     });
 
     mocks.auditLogCreate.mockResolvedValue({});
+
+    mocks.codOtpCreate.mockResolvedValue({
+      id: "otp-1",
+      orderId: "order-1",
+      codeHash: "created-hash",
+    });
+
+    mocks.codOtpUpdateMany.mockResolvedValue({
+      count: 1,
+    });
+
+    mocks.sendArkeselSms.mockResolvedValue({
+      success: true,
+      messageId: "sms-message-1",
+    });
 
     mocks.transaction.mockImplementation(
       async (
@@ -396,6 +440,135 @@ describe("Delivery personnel active deliveries", () => {
           },
         })
       );
+    });
+
+    describe("COD delivery OTP", () => {
+      beforeEach(() => {
+        mocks.assignmentFindFirst.mockResolvedValue(
+          makeCodAssignment()
+        );
+
+        mocks.shipmentFindUnique.mockResolvedValue(
+          makeShipment({ status: "OUT_FOR_DELIVERY" })
+        );
+      });
+
+      it("creates a COD OTP and sends it to the customer's delivery phone", async () => {
+        const response = await PATCH(
+          makeRequest({
+            assignmentId: "assignment-1",
+            status: "OUT_FOR_DELIVERY",
+          })
+        );
+
+        expect(response.status).toBe(200);
+
+        expect(mocks.codOtpCreate).toHaveBeenCalledWith({
+          data: expect.objectContaining({
+            orderId: "order-1",
+            phone: "+233200000000",
+            codeHash: expect.any(String),
+            expiresAt: expect.any(Date),
+            maxAttempts: 5,
+          }),
+        });
+
+        expect(mocks.sendArkeselSms).toHaveBeenCalledWith(
+          "+233200000000",
+          expect.stringMatching(
+            /verification code is \d{6}\. It expires in 5 minutes/
+          )
+        );
+
+        expect(mocks.codOtpUpdateMany).toHaveBeenCalledWith({
+          where: {
+            id: "otp-1",
+            codeHash: expect.any(String),
+            verifiedAt: null,
+            invalidatedAt: null,
+          },
+          data: {
+            providerMessageId: "sms-message-1",
+          },
+        });
+      });
+
+      it("invalidates the exact OTP when SMS delivery fails", async () => {
+        mocks.sendArkeselSms.mockResolvedValue({
+          success: false,
+          messageId: null,
+        });
+
+        const response = await PATCH(
+          makeRequest({
+            assignmentId: "assignment-1",
+            status: "OUT_FOR_DELIVERY",
+          })
+        );
+
+        expect(response.status).toBe(502);
+
+        expect(mocks.codOtpUpdateMany).toHaveBeenCalledWith({
+          where: {
+            id: "otp-1",
+            codeHash: expect.any(String),
+            verifiedAt: null,
+            invalidatedAt: null,
+          },
+          data: {
+            invalidatedAt: expect.any(Date),
+            invalidationReason: "SMS_FAILED",
+          },
+        });
+      });
+
+      it("handles SMS provider exceptions and invalidates the OTP", async () => {
+        mocks.sendArkeselSms.mockRejectedValue(
+          new Error("Arkesel unavailable")
+        );
+
+        const response = await PATCH(
+          makeRequest({
+            assignmentId: "assignment-1",
+            status: "OUT_FOR_DELIVERY",
+          })
+        );
+
+        expect(response.status).toBe(502);
+
+        expect(mocks.codOtpUpdateMany).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: expect.objectContaining({
+              id: "otp-1",
+              codeHash: expect.any(String),
+            }),
+            data: expect.objectContaining({
+              invalidatedAt: expect.any(Date),
+              invalidationReason: "SMS_FAILED",
+            }),
+          })
+        );
+      });
+
+      it("does not report success when the OTP is no longer active after SMS submission", async () => {
+        mocks.codOtpUpdateMany.mockResolvedValue({
+          count: 0,
+        });
+
+        const response = await PATCH(
+          makeRequest({
+            assignmentId: "assignment-1",
+            status: "OUT_FOR_DELIVERY",
+          })
+        );
+
+        expect(response.status).toBe(409);
+
+        const body = await response.json();
+
+        expect(body.success).toBe(false);
+        expect(mocks.sendArkeselSms).toHaveBeenCalled();
+      });
     });
 
     it("rejects skipped tracking transitions", async () => {
