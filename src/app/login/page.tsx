@@ -1,5 +1,4 @@
-
-"use client";
+ "use client";
 
 import { useState, useEffect, Suspense } from "react";
 import { signIn, useSession } from "next-auth/react";
@@ -7,6 +6,14 @@ import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useCartStore } from "@/store/cartStore";
 import { Loader2, ShoppingBag } from "lucide-react";
+
+function getSafeCallbackUrl(url: string | null): string {
+  if (url?.startsWith("/") && !url.startsWith("//")) {
+    return url;
+  }
+
+  return "/";
+}
 
 function LoginFormContent() {
   const router = useRouter();
@@ -18,30 +25,142 @@ function LoginFormContent() {
   const [error, setError] = useState("");
   const [isLoading, setIsLoading] = useState(false);
 
- useEffect(() => {
-  if (status !== "authenticated" || isLoading) return;
+  const callbackUrl = getSafeCallbackUrl(
+    searchParams.get("callbackUrl")
+  );
 
-  const requestedCallback = searchParams.get("callbackUrl");
+  // Redirect users who already have an authenticated session.
+  useEffect(() => {
+    if (status === "authenticated" && !isLoading) {
+      router.replace(callbackUrl);
+    }
+  }, [status, isLoading, callbackUrl, router]);
 
- let callbackUrl = "/";
+  async function mergeGuestCart() {
+    const storageKey = "ibuy-cart-storage";
 
-  if (
-    requestedCallback?.startsWith("/") &&
-    !requestedCallback.startsWith("//")
-  ) {
-    callbackUrl = requestedCallback;
+    try {
+      const storedCart = localStorage.getItem(storageKey);
+
+      if (!storedCart) {
+        console.info("[iBUY Login] No guest cart found.");
+        return;
+      }
+
+      const parsed = JSON.parse(storedCart);
+      const guestItems = parsed?.state?.items;
+
+      if (!Array.isArray(guestItems) || guestItems.length === 0) {
+        console.info("[iBUY Login] Guest cart is empty.");
+        return;
+      }
+
+      console.info(
+        "[iBUY Login] Starting guest cart merge:",
+        guestItems.length
+      );
+
+      // The API requires all three IDs.
+      // Preserve the guest cart if any item is incomplete.
+      const validItems = guestItems.every(
+        (item: {
+          productId?: string;
+          variantId?: string;
+          offerId?: string | null;
+          quantity?: number;
+        }) =>
+          typeof item.productId === "string" &&
+          typeof item.variantId === "string" &&
+          typeof item.offerId === "string" &&
+          Number.isInteger(item.quantity) &&
+          Number(item.quantity) > 0
+      );
+
+      if (!validItems) {
+        console.warn(
+          "[iBUY Login] Some guest cart items have invalid data. Cart preserved."
+        );
+        return;
+      }
+
+      const controller = new AbortController();
+
+      const timeout = setTimeout(() => {
+        controller.abort();
+      }, 5000);
+
+      try {
+        const response = await fetch("/api/cart/merge", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            guestCart: guestItems.map((item: {
+              productId: string;
+              variantId: string;
+              offerId: string;
+              quantity: number;
+            }) => ({
+              productId: item.productId,
+              variantId: item.variantId,
+              offerId: item.offerId,
+              quantity: item.quantity,
+            })),
+          }),
+          signal: controller.signal,
+        });
+
+        const result = await response.json().catch(() => null);
+
+        console.info("[iBUY Login] Cart merge response:", {
+          status: response.status,
+          result,
+        });
+
+        if (!response.ok || result?.success !== true) {
+          console.warn(
+            "[iBUY Login] Cart merge unsuccessful. Guest cart preserved."
+          );
+          return;
+        }
+
+        if (Number(result.skippedCount) > 0) {
+          console.warn(
+            "[iBUY Login] Some items were skipped. Guest cart preserved.",
+            result
+          );
+          return;
+        }
+
+        // Clear the guest cart only after a successful complete merge.
+        useCartStore.getState().clearGuestCart();
+
+        console.info("[iBUY Login] Guest cart merged successfully.");
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch (mergeError) {
+      console.error(
+        "[iBUY Login] Guest cart merge failed:",
+        mergeError
+      );
+
+      // Cart merging must never prevent successful login navigation.
+    }
   }
 
-  router.replace(callbackUrl);
-}, [status, isLoading, router, searchParams]);
-
-  async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
+  async function handleSubmit(
+    e: React.FormEvent<HTMLFormElement>
+  ) {
     e.preventDefault();
 
     if (isLoading) return;
 
     setIsLoading(true);
     setError("");
+
+    console.info("[iBUY Login] Authentication started.");
 
     try {
       const result = await signIn("credentials", {
@@ -51,70 +170,35 @@ function LoginFormContent() {
       });
 
       if (!result || result.error) {
+        console.error(
+          "[iBUY Login] Authentication failed:",
+          result?.error
+        );
+
         setError("Invalid email or password. Please try again.");
         setIsLoading(false);
         return;
       }
 
-      // Merge guest cart after successful authentication.
-      try {
-        const storageKey = "ibuy-cart-storage";
-        const storedCart = localStorage.getItem(storageKey);
+      console.info("[iBUY Login] Authentication successful.");
 
-        if (storedCart) {
-          const parsed = JSON.parse(storedCart);
-          const guestItems = parsed?.state?.items ?? [];
+      // Give cart merging a limited opportunity to complete.
+      await mergeGuestCart();
 
-          if (Array.isArray(guestItems) && guestItems.length > 0) {
-            const response = await fetch("/api/cart/merge", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-              },
-              body: JSON.stringify({
-                guestCart: guestItems.map((item: {
-                  productId: string;
-                  variantId?: string;
-                  offerId?: string | null;
-                  quantity: number;
-                }) => ({
-                  productId: item.productId,
-                  variantId: item.variantId,
-                  offerId: item.offerId,
-                  quantity: item.quantity,
-                })),
-              }),
-            });
+      console.info(
+        "[iBUY Login] Navigating to:",
+        callbackUrl
+      );
 
-            if (response.ok) {
-              useCartStore.getState().clearGuestCart();
-            } else {
-              console.error(
-                "Guest cart merge failed:",
-                response.status,
-                await response.text()
-              );
-            }
-          }
-        }
-      } catch (mergeError) {
-        // Do not prevent login from succeeding if cart merging fails.
-        console.error("Guest cart merge failed:", mergeError);
-      }
-
-      const requestedCallback = searchParams.get("callbackUrl");
-      let callbackUrl = "/";
-
-      if (
-        requestedCallback?.startsWith("/") &&
-        !requestedCallback.startsWith("//")
-      ) {
-        callbackUrl = requestedCallback;
-      }
-
-      router.replace(callbackUrl);
+      // Use a full browser navigation to avoid relying on
+      // client-side router state after authentication.
+      window.location.replace(callbackUrl);
     } catch (submitError) {
-      console.error("Login failed:", submitError);
+      console.error(
+        "[iBUY Login] Login submission failed:",
+        submitError
+      );
+
       setError("An unexpected error occurred. Please try again.");
       setIsLoading(false);
     }
@@ -131,6 +215,7 @@ function LoginFormContent() {
   return (
     <div className="min-h-screen bg-white flex items-center justify-center p-4">
       <div className="max-w-md w-full bg-white rounded-xl shadow-lg p-8 border border-gray-100">
+
         <div className="flex flex-col items-center mb-6">
           <div className="w-12 h-12 bg-green-600 rounded-xl flex items-center justify-center mb-3 shadow-sm">
             <ShoppingBag className="w-7 h-7 text-white" />
@@ -155,6 +240,7 @@ function LoginFormContent() {
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
+
           <div>
             <label
               htmlFor="login-email"
@@ -193,7 +279,7 @@ function LoginFormContent() {
               className="w-full px-4 py-3 border border-gray-200 rounded-lg focus:ring-2 focus:ring-green-500 focus:border-green-500 outline-none transition-colors bg-gray-50 focus:bg-white text-gray-900"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢"
+              placeholder="••••••••"
             />
           </div>
 
@@ -211,16 +297,19 @@ function LoginFormContent() {
               "Sign In"
             )}
           </button>
+
         </form>
 
         <div className="mt-6 text-center space-y-2">
+
           <p className="text-sm text-gray-600">
             Don&apos;t have an account?{" "}
-          <Link
-  href={`/register?callbackUrl=${encodeURIComponent(
-  searchParams.get("callbackUrl") || "/"
-  )}`}
-             className="text-ibuy-primary font-semibold hover:underline">Create account</Link>
+            <Link
+              href={`/register?callbackUrl=${encodeURIComponent(callbackUrl)}`}
+              className="text-ibuy-primary font-semibold hover:underline"
+            >
+              Create account
+            </Link>
           </p>
 
           <Link
@@ -229,6 +318,7 @@ function LoginFormContent() {
           >
             Forgot Password?
           </Link>
+
         </div>
       </div>
     </div>
