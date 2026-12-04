@@ -386,6 +386,7 @@ model CodDeliveryOtp {
   resendCount       Int       @default(0) @map("resend_count")
   verifiedAt        DateTime? @map("verified_at")
   invalidatedAt     DateTime? @map("invalidated_at")
+  invalidationReason String?   @map("invalidation_reason")
   providerMessageId String?   @map("provider_message_id")
   createdAt         DateTime  @default(now()) @map("created_at")
   updatedAt         DateTime  @updatedAt @map("updated_at")

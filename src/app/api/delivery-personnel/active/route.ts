@@ -1,7 +1,14 @@
- import { getServerSession } from "next-auth";
+import { getServerSession } from "next-auth";
 import { NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { authOptions } from "@/lib/auth";
+import {
+  generateOtp,
+  hashOtp,
+  OTP_EXPIRY_MINUTES,
+  OTP_MAX_ATTEMPTS,
+} from "@/lib/cod/otp";
+import { sendArkeselSms } from "@/lib/arkesel";
 import { db } from "@/lib/db";
 import { checkDeliveryPersonnelPermission } from "@/lib/permissions";
 
@@ -35,7 +42,6 @@ export async function GET() {
     }
 
     const userId = session.user.id;
-
     const permitted = await checkDeliveryPersonnelPermission(userId);
 
     if (!permitted) {
@@ -131,7 +137,6 @@ export async function PATCH(request: Request) {
     }
 
     const userId = session.user.id;
-
     const permitted = await checkDeliveryPersonnelPermission(userId);
 
     if (!permitted) {
@@ -150,7 +155,10 @@ export async function PATCH(request: Request) {
       !isTrackingStatus(body.status)
     ) {
       return NextResponse.json(
-        { success: false, message: "Valid assignment ID and tracking status are required." },
+        {
+          success: false,
+          message: "Valid assignment ID and tracking status are required.",
+        },
         { status: 400 }
       );
     }
@@ -173,6 +181,13 @@ export async function PATCH(request: Request) {
               select: {
                 id: true,
                 status: true,
+                deliveryPhone: true,
+                payment: {
+                  select: {
+                    provider: true,
+                    status: true,
+                  },
+                },
                 shipment: {
                   select: {
                     id: true,
@@ -206,6 +221,52 @@ export async function PATCH(request: Request) {
           throw new Error("INVALID_TRANSITION");
         }
 
+        // COD delivery requires a customer OTP.
+        let otpSmsDetails: {
+  phone: string;
+  orderId: string;
+  code: string;
+  otpId: string;
+  codeHash: string;
+} | null = null;
+        if (
+          nextStatus === "OUT_FOR_DELIVERY" &&
+          assignment.order.payment?.provider === "CASH_ON_DELIVERY"
+        ) {
+          if (assignment.order.payment.status !== "PENDING") {
+            throw new Error("COD_PAYMENT_INVALID");
+          }
+
+          const phone = assignment.order.deliveryPhone;
+
+          if (!phone?.trim()) {
+            throw new Error("DELIVERY_PHONE_MISSING");
+          }
+
+          const otpCode = generateOtp();
+          const otpHashValue = hashOtp(otpCode);
+
+        const createdOtp = await tx.codDeliveryOtp.create({
+  data: {
+    orderId: assignment.orderId,
+    phone,
+    codeHash: otpHashValue,
+    expiresAt: new Date(
+      Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000
+    ),
+    maxAttempts: OTP_MAX_ATTEMPTS,
+  },
+});
+
+otpSmsDetails = {
+  phone,
+  orderId: assignment.orderId,
+  code: otpCode,
+  otpId: createdOtp.id,
+  codeHash: otpHashValue,
+};
+        }
+
         let shipment;
 
         if (!assignment.order.shipment) {
@@ -231,14 +292,17 @@ export async function PATCH(request: Request) {
           }
 
           shipment = await tx.shipment.findUnique({
-            where: { id: assignment.order.shipment.id },
+            where: {
+              id: assignment.order.shipment.id,
+            },
           });
         }
 
-        // The order becomes SHIPPED when the personnel picks it up.
         if (!shipment) {
-  throw new Error("SHIPMENT_NOT_FOUND");
-}
+          throw new Error("SHIPMENT_NOT_FOUND");
+        }
+
+        // The order becomes SHIPPED when personnel picks it up.
         if (
           nextStatus === "PICKED_UP" &&
           assignment.order.status === "PROCESSING"
@@ -269,20 +333,111 @@ export async function PATCH(request: Request) {
           },
         });
 
-        return shipment;
+        return {
+          shipment,
+          otpSmsDetails,
+        };
       },
       {
         isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
       }
     );
 
+    // Send OTP after the database transaction commits.
+    const { shipment, otpSmsDetails } = result;
+
+    if (otpSmsDetails) {
+  let messageId: string | null = null;
+
+  try {
+    const smsResult = await sendArkeselSms(
+      otpSmsDetails.phone,
+      `Your iBUY delivery verification code is ${otpSmsDetails.code}. It expires in ${OTP_EXPIRY_MINUTES} minutes. Do not share this code with anyone.`
+    );
+
+    if (smsResult.success && smsResult.messageId) {
+      messageId = smsResult.messageId;
+    }
+  } catch {
+    // Treat SMS provider exceptions as delivery failures.
+  }
+
+  if (!messageId) {
+    await db.codDeliveryOtp.updateMany({
+      where: {
+        id: otpSmsDetails.otpId,
+        codeHash: otpSmsDetails.codeHash,
+        verifiedAt: null,
+        invalidatedAt: null,
+      },
+      data: {
+        invalidatedAt: new Date(),
+        invalidationReason: "SMS_FAILED",
+      },
+    });
+
+    return NextResponse.json(
+      {
+        success: false,
+        message:
+          "Tracking updated, but the delivery OTP SMS could not be sent. Please request a new code.",
+      },
+      { status: 502 }
+    );
+  }
+
+  const recorded = await db.codDeliveryOtp.updateMany({
+    where: {
+      id: otpSmsDetails.otpId,
+      codeHash: otpSmsDetails.codeHash,
+      verifiedAt: null,
+      invalidatedAt: null,
+    },
+    data: {
+      providerMessageId: messageId,
+    },
+  });
+
+  if (recorded.count !== 1) {
+    return NextResponse.json(
+      {
+        success: false,
+        message:
+          "The SMS was submitted, but the verification code is no longer active. Please request a new code.",
+      },
+      { status: 409 }
+    );
+  }
+}
+
     return NextResponse.json({
       success: true,
       message: "Delivery tracking updated successfully.",
-      shipment: result,
+      shipment,
     });
   } catch (error) {
     const code = error instanceof Error ? error.message : "";
+
+    if (code === "COD_PAYMENT_INVALID") {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "COD payment is not eligible for delivery verification.",
+        },
+        { status: 409 }
+      );
+    }
+
+    if (code === "DELIVERY_PHONE_MISSING") {
+      return NextResponse.json(
+        {
+          success: false,
+          message:
+            "A valid delivery phone number is required for COD verification.",
+        },
+        { status: 400 }
+      );
+    }
 
     if (code === "ASSIGNMENT_NOT_FOUND") {
       return NextResponse.json(
@@ -307,11 +462,15 @@ export async function PATCH(request: Request) {
 
     if (
       code === "SHIPMENT_CHANGED" ||
+      code === "SHIPMENT_NOT_FOUND" ||
       code.includes("P2034") ||
       code.includes("P2002")
     ) {
       return NextResponse.json(
-        { success: false, message: "Tracking information changed. Refresh and try again." },
+        {
+          success: false,
+          message: "Tracking information changed. Refresh and try again.",
+        },
         { status: 409 }
       );
     }

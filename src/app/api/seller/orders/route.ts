@@ -1,6 +1,10 @@
+
 import { db } from "@/lib/db";
 import { NextResponse } from "next/server";
-import { sendShippingUpdateEmail, sendDeliveryConfirmationEmail } from "@/lib/email";
+import {
+  sendShippingUpdateEmail,
+  sendDeliveryConfirmationEmail,
+} from "@/lib/email";
 import { authorizeSeller } from "@/lib/seller-auth";
 import { z } from "zod";
 
@@ -12,18 +16,21 @@ const ItemStatusSchema = z.enum([
   "CANCELLED",
 ]);
 
-const UpdateItemSchema = z.object({
-  itemId: z.string().cuid("Invalid item ID"),
-  status: ItemStatusSchema.optional(),
-  trackingNumber: z.string().trim().max(100).optional(),
-  trackingCarrier: z.string().trim().max(80).optional(),
-}).strict().refine(
-  (data) =>
-    data.status !== undefined ||
-    data.trackingNumber !== undefined ||
-    data.trackingCarrier !== undefined,
-  { message: "At least one field must be provided" }
-);
+const UpdateItemSchema = z
+  .object({
+    itemId: z.string().cuid("Invalid item ID"),
+    status: ItemStatusSchema.optional(),
+    trackingNumber: z.string().trim().max(100).optional(),
+    trackingCarrier: z.string().trim().max(80).optional(),
+  })
+  .strict()
+  .refine(
+    (data) =>
+      data.status !== undefined ||
+      data.trackingNumber !== undefined ||
+      data.trackingCarrier !== undefined,
+    { message: "At least one field must be provided" }
+  );
 
 const ALL_STATUSES = [
   "PENDING",
@@ -44,7 +51,7 @@ const ALLOWED_TRANSITIONS: Record<string, string[]> = {
 };
 
 // ==========================================
-// GET: Fetch only this seller's order items
+// GET: Fetch this seller's order items
 // ==========================================
 export async function GET(req: Request) {
   try {
@@ -76,7 +83,9 @@ export async function GET(req: Request) {
 
     if (
       itemStatus !== "ALL" &&
-      !ALL_STATUSES.includes(itemStatus as typeof ALL_STATUSES[number])
+      !ALL_STATUSES.includes(
+        itemStatus as (typeof ALL_STATUSES)[number]
+      )
     ) {
       return NextResponse.json(
         { error: "Invalid order item status" },
@@ -91,12 +100,12 @@ export async function GET(req: Request) {
       ...(itemStatus !== "ALL" ? { status: itemStatus } : {}),
     };
 
-   const whereClause = {
-  ...(orderId ? { id: orderId } : {}),
-  items: {
-    some: itemWhere,
-  },
-};
+    const whereClause = {
+      ...(orderId ? { id: orderId } : {}),
+      items: {
+        some: itemWhere,
+      },
+    };
 
     const [orders, total] = await Promise.all([
       db.order.findMany({
@@ -110,6 +119,8 @@ export async function GET(req: Request) {
           },
           payment: {
             select: {
+              provider: true,
+              status: true,
               paymentMethod: true,
             },
           },
@@ -118,9 +129,15 @@ export async function GET(req: Request) {
               recipientName: true,
               phone: true,
               neighbourhood: true,
-              region: { select: { name: true } },
-              district: { select: { name: true } },
-              locality: { select: { name: true } },
+              region: {
+                select: { name: true },
+              },
+              district: {
+                select: { name: true },
+              },
+              locality: {
+                select: { name: true },
+              },
             },
           },
           items: {
@@ -151,7 +168,9 @@ export async function GET(req: Request) {
         skip,
         take: limit,
       }),
-      db.order.count({ where: whereClause }),
+      db.order.count({
+        where: whereClause,
+      }),
     ]);
 
     const formattedOrders = orders.map((order) => {
@@ -277,7 +296,6 @@ export async function PATCH(req: Request) {
       trackingCarrier,
     } = validation.data;
 
-    // Never retrieve an item belonging to another seller.
     const orderItem = await db.orderItem.findFirst({
       where: {
         id: itemId,
@@ -285,13 +303,14 @@ export async function PATCH(req: Request) {
       },
       include: {
         order: {
-  include: {
-    payment: {
-      select: {
-        status: true,
-      },
-    },
-    user: {
+          include: {
+            payment: {
+              select: {
+                status: true,
+                provider: true,
+              },
+            },
+            user: {
               select: {
                 id: true,
                 email: true,
@@ -319,17 +338,34 @@ export async function PATCH(req: Request) {
         { status: 404 }
       );
     }
+
+    // COD delivery requires customer OTP verification.
     if (
-  status === "CANCELLED" &&
-  orderItem.order.payment?.status !== "SUCCESSFUL"
-) {
-  return NextResponse.json(
-    {
-      error: "This item cannot be cancelled because its payment has not been confirmed.",
-    },
-    { status: 409 }
-  );
-}
+      status === "DELIVERED" &&
+      orderItem.order.payment?.provider === "CASH_ON_DELIVERY"
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "COD delivery can only be confirmed through customer OTP verification.",
+        },
+        { status: 409 }
+      );
+    }
+
+    // Prevent cancellation of unpaid items.
+    if (
+      status === "CANCELLED" &&
+      orderItem.order.payment?.status !== "SUCCESSFUL"
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "This item cannot be cancelled because its payment has not been confirmed.",
+        },
+        { status: 409 }
+      );
+    }
 
     const statusChanged =
       status !== undefined && status !== orderItem.status;
@@ -345,11 +381,10 @@ export async function PATCH(req: Request) {
       );
     }
 
-    // Enforce forward-only fulfilment transitions.
-    if (statusChanged) {
+    if (statusChanged && status) {
       const allowed = ALLOWED_TRANSITIONS[orderItem.status] || [];
 
-      if (!allowed.includes(status!)) {
+      if (!allowed.includes(status)) {
         return NextResponse.json(
           {
             error: `Cannot change order item from ${orderItem.status} to ${status}.`,
@@ -359,13 +394,13 @@ export async function PATCH(req: Request) {
       }
     }
 
-    // Tracking information can only be edited while shipped.
     const resultingStatus = status ?? orderItem.status;
 
     if (trackingChanged && resultingStatus !== "SHIPPED") {
       return NextResponse.json(
         {
-          error: "Tracking information can only be updated for shipped items.",
+          error:
+            "Tracking information can only be updated for shipped items.",
         },
         { status: 400 }
       );
@@ -379,7 +414,7 @@ export async function PATCH(req: Request) {
       deliveredAt?: Date;
     } = {};
 
-    if (statusChanged) {
+    if (statusChanged && status) {
       updateData.status = status;
     }
 
@@ -409,7 +444,6 @@ export async function PATCH(req: Request) {
         ? trackingCarrier || null
         : orderItem.trackingCarrier;
 
-    // Update and notify atomically.
     const transactionResult = await db.$transaction(async (tx) => {
       const updated = await tx.orderItem.updateMany({
         where: {
@@ -423,33 +457,36 @@ export async function PATCH(req: Request) {
       if (updated.count !== 1) {
         return false;
       }
+
+      // Restore inventory when an item is cancelled.
       if (statusChanged && status === "CANCELLED") {
-  if (!orderItem.offerId) {
-    throw new Error(
-      `Order item ${orderItem.id} has no offerId; inventory restoration requires reconciliation.`
-    );
-  }
+        if (!orderItem.offerId) {
+          throw new Error(
+            `Order item ${orderItem.id} has no offerId; inventory restoration requires reconciliation.`
+          );
+        }
 
-  const restored = await tx.sellerOffer.updateMany({
-    where: {
-      id: orderItem.offerId,
-      sellerId: access.sellerId,
-    },
-    data: {
-      stockQuantity: {
-        increment: orderItem.quantity,
-      },
-    },
-  });
+        const restored = await tx.sellerOffer.updateMany({
+          where: {
+            id: orderItem.offerId,
+            sellerId: access.sellerId,
+          },
+          data: {
+            stockQuantity: {
+              increment: orderItem.quantity,
+            },
+          },
+        });
 
-  if (restored.count !== 1) {
-    throw new Error(
-      `Could not restore inventory for order item ${orderItem.id}.`
-    );
-  }
-}
+        if (restored.count !== 1) {
+          throw new Error(
+            `Could not restore inventory for order item ${orderItem.id}.`
+          );
+        }
+      }
 
-      if (statusChanged) {
+      // Notify the customer about status changes.
+      if (statusChanged && status) {
         const orderShortId = orderItem.order.id
           .slice(-8)
           .toUpperCase();
@@ -472,7 +509,11 @@ export async function PATCH(req: Request) {
           case "SHIPPED":
             title = `Order #${orderShortId} Has Been Shipped!`;
             message = finalTrackingNumber
-              ? `Track your package: ${finalTrackingNumber}${finalTrackingCarrier ? ` via ${finalTrackingCarrier}` : ""}`
+              ? `Track your package: ${finalTrackingNumber}${
+                  finalTrackingCarrier
+                    ? ` via ${finalTrackingCarrier}`
+                    : ""
+                }`
               : "Your package is on its way! You will be notified when it arrives.";
             break;
 
@@ -499,12 +540,14 @@ export async function PATCH(req: Request) {
             link: `/account/orders/${orderItem.order.id}`,
             isRead: false,
           },
-              });
+        });
       }
 
-      // Synchronize the parent order with fulfilment progress.
+      // Aggregate fulfilment status across all order items.
       const orderForAggregation = await tx.order.findUnique({
-        where: { id: orderItem.order.id },
+        where: {
+          id: orderItem.order.id,
+        },
         select: {
           status: true,
           items: {
@@ -515,7 +558,6 @@ export async function PATCH(req: Request) {
         },
       });
 
-      // Never override payment-pending, cancelled, or refunded orders.
       if (
         orderForAggregation &&
         ["CONFIRMED", "PROCESSING", "SHIPPED", "DELIVERED"].includes(
@@ -571,21 +613,24 @@ export async function PATCH(req: Request) {
 
     if (!transactionResult) {
       return NextResponse.json(
-        { error: "This order item changed. Refresh and try again." },
+        {
+          error: "This order item changed. Refresh and try again.",
+        },
         { status: 409 }
       );
     }
 
-    // Send email after the database transaction.
-    // Email failures must not undo a successful order update.
+    // Send emails after the transaction.
+    // Email failure must not undo a successful database update.
     if (
       statusChanged &&
       (status === "SHIPPED" || status === "DELIVERED")
     ) {
       try {
         const customerName =
-          `${orderItem.order.user.firstName || ""} ${orderItem.order.user.lastName || ""}`.trim() ||
-          "Valued Customer";
+          `${orderItem.order.user.firstName || ""} ${
+            orderItem.order.user.lastName || ""
+          }`.trim() || "Valued Customer";
 
         const orderItems = orderItem.order.items.map((item) => ({
           title: item.title,
