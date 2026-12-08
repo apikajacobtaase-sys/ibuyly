@@ -1,4 +1,4 @@
- import { getServerSession } from "next-auth";
+  import { getServerSession } from "next-auth";
 import { NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { authOptions } from "@/lib/auth";
@@ -536,6 +536,12 @@ export async function PATCH(
                         commissionRate: true,
                       },
                     },
+                    store: {
+                      select: {
+                        id: true,
+                        sellerId: true,
+                      },
+                    },
                   },
                 },
               },
@@ -632,6 +638,7 @@ export async function PATCH(
           items: currentOrder.items.map((item) => ({
             id: item.id,
             sellerId: item.sellerId,
+            storeId: item.storeId ?? null,
             offerId: item.offerId,
             variantId: item.variantId,
             quantity: item.quantity,
@@ -642,6 +649,10 @@ export async function PATCH(
                   id: item.offer.id,
                   sellerId: item.offer.sellerId,
                   variantId: item.offer.variantId,
+                  store: {
+                    id: item.offer.store.id,
+                    sellerId: item.offer.store.sellerId,
+                  },
                   seller: {
                     id: item.offer.seller.id,
                     commissionRate: item.offer.seller.commissionRate,
@@ -666,52 +677,82 @@ export async function PATCH(
           }
         }
 
-        // Create seller financial records.
+        // Create Store-attributed financial records.
+        // Each record retains sellerId so seller-wide reporting
+        // continues to aggregate across all of the seller's Stores.
         for (const [sellerId, seller] of sellerTotals) {
           const orderLabel = `Order #${currentOrder.id
             .slice(-8)
             .toUpperCase()}`;
 
-          await tx.sellerFinancialRecord.create({
-            data: {
-              sellerId,
-              orderId: currentOrder.id,
-              type: "SALE",
-              amount: seller.grossCents / 100,
-              currency: currentOrder.payment.currency,
-              description: `${orderLabel} - Gross sale`,
-            },
-          });
+          const storeGroups = new Map<
+            string | null,
+            typeof seller.items
+          >();
 
-          if (seller.discountCents > 0) {
-            await tx.sellerFinancialRecord.create({
-              data: {
-                sellerId,
-                orderId: currentOrder.id,
-                type: "DISCOUNT",
-                amount: -seller.discountCents / 100,
-                currency: currentOrder.payment.currency,
-                description: `${orderLabel} - Seller-funded discount`,
-              },
-            });
+          for (const item of seller.items) {
+            const storeId = item.storeId ?? null;
+            const group = storeGroups.get(storeId) ?? [];
+
+            group.push(item);
+            storeGroups.set(storeId, group);
           }
 
-          const commissionCents = seller.items.reduce(
-            (sum, item) => sum + item.commissionCents,
-            0
-          );
+          for (const [storeId, items] of storeGroups) {
+            const grossCents = items.reduce(
+              (sum, item) => sum + item.grossCents,
+              0
+            );
 
-          if (commissionCents > 0) {
+            const discountCents = items.reduce(
+              (sum, item) => sum + item.discountCents,
+              0
+            );
+
+            const commissionCents = items.reduce(
+              (sum, item) => sum + item.commissionCents,
+              0
+            );
+
             await tx.sellerFinancialRecord.create({
               data: {
                 sellerId,
+                storeId,
                 orderId: currentOrder.id,
-                type: "FEE",
-                amount: -commissionCents / 100,
+                type: "SALE",
+                amount: grossCents / 100,
                 currency: currentOrder.payment.currency,
-                description: `Platform commission (${seller.commissionRate}%)`,
+                description: `${orderLabel} - Gross sale`,
               },
             });
+
+            if (discountCents > 0) {
+              await tx.sellerFinancialRecord.create({
+                data: {
+                  sellerId,
+                  storeId,
+                  orderId: currentOrder.id,
+                  type: "DISCOUNT",
+                  amount: -discountCents / 100,
+                  currency: currentOrder.payment.currency,
+                  description: `${orderLabel} - Seller-funded discount`,
+                },
+              });
+            }
+
+            if (commissionCents > 0) {
+              await tx.sellerFinancialRecord.create({
+                data: {
+                  sellerId,
+                  storeId,
+                  orderId: currentOrder.id,
+                  type: "FEE",
+                  amount: -commissionCents / 100,
+                  currency: currentOrder.payment.currency,
+                  description: `Platform commission (${seller.commissionRate}%)`,
+                },
+              });
+            }
           }
         }
 

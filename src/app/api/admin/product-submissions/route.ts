@@ -30,6 +30,7 @@ export async function GET() {
               select: {
                 id: true,
                 sellerId: true,
+                storeId: true,
                 price: true,
                 stockQuantity: true,
                 sellerSku: true,
@@ -117,176 +118,244 @@ export async function PATCH(req: Request) {
 
     const data = validation.data;
 
-    const result = await db.$transaction(async (tx) => {
-      const product = await tx.product.findUnique({
-        where: {
-          id: data.productId,
-        },
-        include: {
-          variants: {
-            include: {
-              sellerOffers: true,
+    const result = await db.$transaction(
+      async (tx) => {
+        const product = await tx.product.findUnique({
+          where: {
+            id: data.productId,
+          },
+          include: {
+            variants: {
+              include: {
+                sellerOffers: true,
+              },
             },
           },
-        },
-      });
+        });
 
-      if (!product) {
-        throw new Error("PRODUCT_NOT_FOUND");
-      }
+        if (!product) {
+          throw new Error("PRODUCT_NOT_FOUND");
+        }
 
-      if (product.status !== "PENDING_REVIEW") {
-        throw new Error("PRODUCT_ALREADY_REVIEWED");
-      }
+        if (product.status !== "PENDING_REVIEW") {
+          throw new Error("PRODUCT_ALREADY_REVIEWED");
+        }
 
-      const now = new Date();
+        if (!product.submittedBySellerId) {
+          throw new Error("SUBMISSION_SELLER_MISSING");
+        }
 
-      if (data.action === "REJECT") {
+        // Historical submissions without an originating store
+        // must not be assigned to an arbitrary store.
+        if (!product.submissionStoreId) {
+          throw new Error("INVALID_SUBMISSION_STORE");
+        }
+
+        const submissionStoreId = product.submissionStoreId;
+
+        // Verify that the recorded originating store belongs
+        // to the seller who submitted this product.
+        const submissionStore = await tx.store.findFirst({
+          where: {
+            id: submissionStoreId,
+            sellerId: product.submittedBySellerId,
+          },
+          select: {
+            id: true,
+          },
+        });
+
+        if (!submissionStore) {
+          throw new Error("INVALID_SUBMISSION_STORE");
+        }
+
+        // Identify only the offers belonging to the originating store.
+        const submissionOffers = product.variants.flatMap((variant) =>
+          variant.sellerOffers.filter(
+            (offer) =>
+              offer.sellerId === product.submittedBySellerId &&
+              offer.storeId === submissionStoreId
+          )
+        );
+
+        const offersByVariant = new Map(
+          submissionOffers.map((offer) => [offer.variantId, offer])
+        );
+
+        const hasInvalidOffers =
+          submissionOffers.length !== product.variants.length ||
+          offersByVariant.size !== product.variants.length ||
+          product.variants.some(
+            (variant) => !offersByVariant.has(variant.id)
+          );
+
+        if (hasInvalidOffers) {
+          throw new Error("INVALID_SUBMISSION_STORE");
+        }
+
+        const now = new Date();
+
+        // REJECT SUBMISSION
+        if (data.action === "REJECT") {
+          await tx.product.update({
+            where: {
+              id: product.id,
+            },
+            data: {
+              status: "REJECTED",
+              reviewNote: data.reason,
+              reviewedAt: now,
+              reviewedById: user.id,
+            },
+          });
+
+          await tx.productVariant.updateMany({
+            where: {
+              productId: product.id,
+            },
+            data: {
+              isActive: false,
+            },
+          });
+
+          // Pause only offers belonging to the originating store.
+          for (const offer of submissionOffers) {
+            await tx.sellerOffer.update({
+              where: {
+                id: offer.id,
+                storeId: submissionStoreId,
+              },
+              data: {
+                status: "PAUSED",
+              },
+            });
+          }
+
+          await tx.auditLog.create({
+            data: {
+              userId: user.id,
+              action: "PRODUCT_SUBMISSION_REJECTED",
+              resourceType: "Product",
+              resourceId: product.id,
+              metadata: {
+                title: product.title,
+                sellerId: product.submittedBySellerId,
+                storeId: submissionStoreId,
+                reason: data.reason,
+              },
+            },
+          });
+
+          return {
+            action: "REJECTED",
+            productId: product.id,
+            reviewNote: data.reason,
+          };
+        }
+
+        // Prevent duplicate catalogue products.
+        const duplicate = await tx.product.findFirst({
+          where: {
+            id: { not: product.id },
+            categoryId: product.categoryId,
+            title: {
+              equals: product.title,
+              mode: "insensitive",
+            },
+            status: {
+              in: ["ACTIVE", "OUT_OF_STOCK"],
+            },
+          },
+          select: {
+            id: true,
+            title: true,
+          },
+        });
+
+        if (duplicate) {
+          throw new Error("DUPLICATE_CATALOGUE_PRODUCT");
+        }
+
+        const totalStock = product.variants.reduce(
+          (total, variant) => total + variant.stockQuantity,
+          0
+        );
+
+        const productStatus =
+          totalStock > 0 ? "ACTIVE" : "OUT_OF_STOCK";
+
+        // Approve the shared catalogue product.
         await tx.product.update({
           where: {
             id: product.id,
           },
           data: {
-            status: "REJECTED",
-            reviewNote: data.reason,
+            sellerId: null,
+            status: productStatus,
+            reviewNote: null,
             reviewedAt: now,
             reviewedById: user.id,
           },
         });
 
-        await tx.productVariant.updateMany({
-          where: {
-            productId: product.id,
-          },
-          data: {
-            isActive: false,
-          },
-        });
+        // Update global variant availability and only the
+        // originating store's corresponding seller offer.
+        for (const variant of product.variants) {
+          const hasStock = variant.stockQuantity > 0;
 
-        await tx.sellerOffer.updateMany({
-          where: {
-            sellerId: product.submittedBySellerId!,
-            variantId: {
-              in: product.variants.map((variant) => variant.id),
+          await tx.productVariant.update({
+            where: {
+              id: variant.id,
             },
-          },
-          data: {
-            status: "PAUSED",
-          },
-        });
+            data: {
+              isActive: hasStock,
+            },
+          });
+
+          const offer = offersByVariant.get(variant.id);
+
+          if (!offer) {
+            throw new Error("INVALID_SUBMISSION_STORE");
+          }
+
+          await tx.sellerOffer.update({
+            where: {
+              id: offer.id,
+              storeId: submissionStoreId,
+            },
+            data: {
+              status: hasStock ? "ACTIVE" : "OUT_OF_STOCK",
+            },
+          });
+        }
 
         await tx.auditLog.create({
           data: {
             userId: user.id,
-            action: "PRODUCT_SUBMISSION_REJECTED",
+            action: "PRODUCT_SUBMISSION_APPROVED",
             resourceType: "Product",
             resourceId: product.id,
             metadata: {
               title: product.title,
               sellerId: product.submittedBySellerId,
-              reason: data.reason,
+              storeId: submissionStoreId,
+              productStatus,
+              totalStock,
             },
           },
         });
 
         return {
-          action: "REJECTED",
+          action: "APPROVED",
           productId: product.id,
-          reviewNote: data.reason,
+          productStatus,
         };
+      },
+      {
+        maxWait: 10000,
+        timeout: 20000,
       }
-
-      // Prevent duplicate catalogue products.
-      const duplicate = await tx.product.findFirst({
-        where: {
-          id: { not: product.id },
-          categoryId: product.categoryId,
-          title: {
-            equals: product.title,
-            mode: "insensitive",
-          },
-          status: {
-            in: ["ACTIVE", "OUT_OF_STOCK"],
-          },
-        },
-        select: {
-          id: true,
-          title: true,
-        },
-      });
-
-      if (duplicate) {
-        throw new Error("DUPLICATE_CATALOGUE_PRODUCT");
-      }
-
-      const totalStock = product.variants.reduce(
-        (total, variant) => total + variant.stockQuantity,
-        0
-      );
-
-      const productStatus =
-        totalStock > 0 ? "ACTIVE" : "OUT_OF_STOCK";
-
-      await tx.product.update({
-        where: {
-          id: product.id,
-        },
-        data: {
-          sellerId: null,
-          status: productStatus,
-          reviewNote: null,
-          reviewedAt: now,
-          reviewedById: user.id,
-        },
-      });
-
-      for (const variant of product.variants) {
-        const hasStock = variant.stockQuantity > 0;
-
-        await tx.productVariant.update({
-          where: {
-            id: variant.id,
-          },
-          data: {
-            isActive: hasStock,
-          },
-        });
-
-        await tx.sellerOffer.updateMany({
-          where: {
-            sellerId: product.submittedBySellerId!,
-            variantId: variant.id,
-          },
-          data: {
-            status: hasStock ? "ACTIVE" : "OUT_OF_STOCK",
-          },
-        });
-      }
-
-      await tx.auditLog.create({
-        data: {
-          userId: user.id,
-          action: "PRODUCT_SUBMISSION_APPROVED",
-          resourceType: "Product",
-          resourceId: product.id,
-          metadata: {
-            title: product.title,
-            sellerId: product.submittedBySellerId,
-            productStatus,
-            totalStock,
-          },
-        },
-      });
-
-      return {
-        action: "APPROVED",
-        productId: product.id,
-        productStatus,
-      };
-    }, {
-      maxWait: 10000,
-      timeout: 20000,
-    });
+    );
 
     return NextResponse.json({
       success: true,
@@ -312,7 +381,21 @@ export async function PATCH(req: Request) {
     if (error.message === "DUPLICATE_CATALOGUE_PRODUCT") {
       return NextResponse.json(
         {
-          error: "A catalogue product with this title and category already exists. Review the existing product before approving this submission.",
+          error:
+            "A catalogue product with this title and category already exists. Review the existing product before approving this submission.",
+        },
+        { status: 409 }
+      );
+    }
+
+    if (
+      error.message === "SUBMISSION_SELLER_MISSING" ||
+      error.message === "INVALID_SUBMISSION_STORE"
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "Invalid seller or store assignment for this submission.",
         },
         { status: 409 }
       );

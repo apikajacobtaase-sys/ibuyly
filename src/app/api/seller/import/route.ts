@@ -1,4 +1,4 @@
-import { db } from "@/lib/db";
+ import { db } from "@/lib/db";
 import { NextResponse } from "next/server";
 import { authorizeSeller } from "@/lib/seller-auth";
 import Papa from "papaparse";
@@ -29,6 +29,29 @@ export async function POST(req: Request) {
 
     if (!inventoryAccess.authorized) {
       return inventoryAccess.response;
+    }
+
+    if (inventoryAccess.storeId !== productAccess.storeId) {
+      return NextResponse.json(
+        { error: "Store permission mismatch." },
+        { status: 403 }
+      );
+    }
+
+    const store = await db.store.findFirst({
+      where: {
+        id: productAccess.storeId,
+        sellerId: productAccess.sellerId,
+        isActive: true,
+      },
+      select: { id: true },
+    });
+
+    if (!store) {
+      return NextResponse.json(
+        { error: "The selected store is unavailable." },
+        { status: 404 }
+      );
     }
 
     const formData = await req.formData();
@@ -160,12 +183,10 @@ export async function POST(req: Request) {
           continue;
         }
 
-        const existingOffer = await db.sellerOffer.findUnique({
+        const existingOffer = await db.sellerOffer.findFirst({
           where: {
-            sellerId_variantId: {
-              sellerId: productAccess.sellerId,
-              variantId: variant.id,
-            },
+            storeId: store.id,
+            variantId: variant.id,
           },
           select: { id: true },
         });
@@ -180,6 +201,7 @@ export async function POST(req: Request) {
         const offer = await db.sellerOffer.create({
           data: {
             sellerId: productAccess.sellerId,
+            storeId: store.id,
             variantId: variant.id,
             price: data.price,
             stockQuantity: data.stock,

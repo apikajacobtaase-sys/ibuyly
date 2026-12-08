@@ -1,4 +1,4 @@
-import { db } from "@/lib/db";
+ import { db } from "@/lib/db";
 import { NextResponse } from "next/server";
 import { authorizeSeller } from "@/lib/seller-auth";
 import { z } from "zod";
@@ -23,7 +23,7 @@ export async function GET() {
     if (!access.authorized) return access.response;
 
     const offers = await db.sellerOffer.findMany({
-      where: { sellerId: access.sellerId },
+      where: { storeId: access.storeId },
       include: {
         variant: {
           include: {
@@ -110,7 +110,7 @@ export async function PATCH(req: Request) {
 
     const { offerId, stockQuantity, price, status } = parsed.data;
 
-    if (price !== undefined) {
+    if (price !== undefined || status === "ACTIVE") {
       const productAccess = await authorizeSeller(
         "manage_products",
         access.sellerId
@@ -119,12 +119,19 @@ export async function PATCH(req: Request) {
       if (!productAccess.authorized) {
         return productAccess.response;
       }
+
+      if (productAccess.storeId !== access.storeId) {
+        return NextResponse.json(
+          { error: "Store permission mismatch" },
+          { status: 403 }
+        );
+      }
     }
 
     const offer = await db.sellerOffer.findFirst({
       where: {
         id: offerId,
-        sellerId: access.sellerId,
+        storeId: access.storeId,
       },
       select: {
         id: true,
@@ -159,7 +166,7 @@ export async function PATCH(req: Request) {
     const updated = await db.sellerOffer.updateMany({
       where: {
         id: offer.id,
-        sellerId: access.sellerId,
+        storeId: access.storeId,
       },
       data: {
         ...(stockQuantity !== undefined && { stockQuantity }),

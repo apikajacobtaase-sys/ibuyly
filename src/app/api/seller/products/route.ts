@@ -1,3 +1,4 @@
+
 import { db } from "@/lib/db";
 import { NextResponse } from "next/server";
 import { authorizeSeller } from "@/lib/seller-auth";
@@ -31,7 +32,31 @@ async function readBody(req: Request): Promise<unknown | null> {
   }
 }
 
-// GET: List this seller's catalogue offers.
+async function verifyStorePermission(
+  permission: "manage_products" | "manage_inventory",
+  sellerId: string,
+  storeId: string
+) {
+  const access = await authorizeSeller(permission, sellerId);
+
+  if (!access.authorized) {
+    return access;
+  }
+
+  if (access.storeId !== storeId) {
+    return {
+      authorized: false as const,
+      response: NextResponse.json(
+        { error: "Store authorization mismatch." },
+        { status: 403 }
+      ),
+    };
+  }
+
+  return access;
+}
+
+// GET: List offers belonging only to the active store.
 export async function GET(req: Request) {
   try {
     const auth = await authorizeSeller("manage_products");
@@ -51,7 +76,7 @@ export async function GET(req: Request) {
     const sort = searchParams.get("sort") || "newest";
 
     const where: Prisma.SellerOfferWhereInput = {
-      sellerId: auth.sellerId,
+      storeId: auth.storeId,
       ...(status &&
       ["ACTIVE", "PAUSED", "OUT_OF_STOCK"].includes(status)
         ? { status: status as "ACTIVE" | "PAUSED" | "OUT_OF_STOCK" }
@@ -130,6 +155,7 @@ export async function GET(req: Request) {
 
     return NextResponse.json({
       products,
+      storeId: auth.storeId,
       pagination: {
         totalPages: Math.ceil(total / limit),
         total,
@@ -137,7 +163,7 @@ export async function GET(req: Request) {
       },
     });
   } catch (error) {
-    console.error("GET Seller Offers Error:", error);
+    console.error("GET Seller Products Error:", error);
 
     return NextResponse.json(
       { error: "Failed to fetch your inventory." },
@@ -146,7 +172,7 @@ export async function GET(req: Request) {
   }
 }
 
-// POST: Create an offer for an existing catalogue variant.
+// POST: Add a catalogue variant to the active store.
 export async function POST(req: Request) {
   try {
     const body = await readBody(req);
@@ -201,7 +227,9 @@ export async function POST(req: Request) {
 
     if (
       condition !== undefined &&
-      (typeof condition !== "string" || condition.trim().length > 50)
+      (typeof condition !== "string" ||
+        condition.trim().length === 0 ||
+        condition.trim().length > 50)
     ) {
       return NextResponse.json(
         { error: "Enter a valid product condition." },
@@ -220,9 +248,10 @@ export async function POST(req: Request) {
 
     if (!auth.authorized) return auth.response;
 
-    const inventoryAuth = await authorizeSeller(
+    const inventoryAuth = await verifyStorePermission(
       "manage_inventory",
-      auth.sellerId
+      auth.sellerId,
+      auth.storeId
     );
 
     if (!inventoryAuth.authorized) return inventoryAuth.response;
@@ -253,19 +282,17 @@ export async function POST(req: Request) {
       );
     }
 
-    const existingOffer = await db.sellerOffer.findUnique({
+    const existingOffer = await db.sellerOffer.findFirst({
       where: {
-        sellerId_variantId: {
-          sellerId: auth.sellerId,
-          variantId,
-        },
+        storeId: auth.storeId,
+        variantId,
       },
       select: { id: true },
     });
 
     if (existingOffer) {
       return NextResponse.json(
-        { error: "You have already listed this variant." },
+        { error: "This variant is already listed in this store." },
         { status: 409 }
       );
     }
@@ -280,17 +307,14 @@ export async function POST(req: Request) {
     const offer = await db.sellerOffer.create({
       data: {
         sellerId: auth.sellerId,
+        storeId: auth.storeId,
         variantId,
         price: new Prisma.Decimal(String(price)),
         stockQuantity,
         sellerSku:
-          typeof sellerSku === "string" && sellerSku.trim()
-            ? sellerSku.trim()
-            : null,
+          typeof sellerSku === "string" ? sellerSku.trim() || null : null,
         condition:
-          typeof condition === "string" && condition.trim()
-            ? condition.trim()
-            : "NEW",
+          typeof condition === "string" ? condition.trim() : "New",
         status: offerStatus,
       },
     });
@@ -308,12 +332,13 @@ export async function POST(req: Request) {
           price: Number(offer.price),
           stock: offer.stockQuantity,
           status: offer.status,
+          storeId: offer.storeId,
         },
       },
       { status: 201 }
     );
   } catch (error) {
-    console.error("POST Seller Offer Error:", error);
+    console.error("POST Seller Product Error:", error);
 
     if (
       error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -332,7 +357,7 @@ export async function POST(req: Request) {
   }
 }
 
-// PUT: Update price and/or stock on one seller offer.
+// PUT: Update price and/or stock for an offer in the active store.
 export async function PUT(req: Request) {
   try {
     const body = await readBody(req);
@@ -378,19 +403,18 @@ export async function PUT(req: Request) {
       );
     }
 
-    // Price and stock are independently permission-controlled.
-    const permission = price !== undefined
-      ? "manage_products"
-      : "manage_inventory";
+    const permission =
+      price !== undefined ? "manage_products" : "manage_inventory";
 
     const auth = await authorizeSeller(permission);
 
     if (!auth.authorized) return auth.response;
 
-    if (price !== undefined && stockQuantity !== undefined) {
-      const inventoryAuth = await authorizeSeller(
+    if (stockQuantity !== undefined && price !== undefined) {
+      const inventoryAuth = await verifyStorePermission(
         "manage_inventory",
-        auth.sellerId
+        auth.sellerId,
+        auth.storeId
       );
 
       if (!inventoryAuth.authorized) return inventoryAuth.response;
@@ -399,13 +423,13 @@ export async function PUT(req: Request) {
     const existingOffer = await db.sellerOffer.findFirst({
       where: {
         id: offerId,
-        sellerId: auth.sellerId,
+        storeId: auth.storeId,
       },
     });
 
     if (!existingOffer) {
       return NextResponse.json(
-        { error: "Offer not found in your inventory." },
+        { error: "Offer not found in the active store." },
         { status: 404 }
       );
     }
@@ -437,12 +461,15 @@ export async function PUT(req: Request) {
       offer: {
         id: offer.id,
         price: Number(offer.price),
-        stock: offer.stockQuantity,
+        ...(auth.permissions.canManageInventory
+  ? { stock: offer.stockQuantity }
+  : {}),
         status: offer.status,
+        storeId: offer.storeId,
       },
     });
   } catch (error) {
-    console.error("PUT Seller Offer Error:", error);
+    console.error("PUT Seller Product Error:", error);
 
     return NextResponse.json(
       { error: "Failed to update your offer." },
@@ -480,9 +507,10 @@ export async function PATCH(req: Request) {
     if (!auth.authorized) return auth.response;
 
     if (status === "OUT_OF_STOCK") {
-      const inventoryAuth = await authorizeSeller(
+      const inventoryAuth = await verifyStorePermission(
         "manage_inventory",
-        auth.sellerId
+        auth.sellerId,
+        auth.storeId
       );
 
       if (!inventoryAuth.authorized) return inventoryAuth.response;
@@ -491,13 +519,13 @@ export async function PATCH(req: Request) {
     const existingOffer = await db.sellerOffer.findFirst({
       where: {
         id: offerId,
-        sellerId: auth.sellerId,
+        storeId: auth.storeId,
       },
     });
 
     if (!existingOffer) {
       return NextResponse.json(
-        { error: "Offer not found in your inventory." },
+        { error: "Offer not found in the active store." },
         { status: 404 }
       );
     }
@@ -511,7 +539,9 @@ export async function PATCH(req: Request) {
 
     const offer = await db.sellerOffer.update({
       where: { id: existingOffer.id },
-      data: { status: status as "ACTIVE" | "PAUSED" | "OUT_OF_STOCK" },
+      data: {
+        status: status as "ACTIVE" | "PAUSED" | "OUT_OF_STOCK",
+      },
     });
 
     return NextResponse.json({
@@ -520,10 +550,11 @@ export async function PATCH(req: Request) {
       offer: {
         id: offer.id,
         status: offer.status,
+        storeId: offer.storeId,
       },
     });
   } catch (error) {
-    console.error("PATCH Seller Offer Error:", error);
+    console.error("PATCH Seller Product Error:", error);
 
     return NextResponse.json(
       { error: "Failed to update offer status." },
@@ -532,7 +563,7 @@ export async function PATCH(req: Request) {
   }
 }
 
-// DELETE: Remove a seller's offer without deleting catalogue data.
+// DELETE: Remove an offer only from the active store.
 export async function DELETE(req: Request) {
   try {
     const auth = await authorizeSeller("manage_products");
@@ -552,13 +583,13 @@ export async function DELETE(req: Request) {
     const result = await db.sellerOffer.deleteMany({
       where: {
         id: offerId,
-        sellerId: auth.sellerId,
+        storeId: auth.storeId,
       },
     });
 
     if (result.count === 0) {
       return NextResponse.json(
-        { error: "Offer not found in your inventory." },
+        { error: "Offer not found in the active store." },
         { status: 404 }
       );
     }
@@ -568,7 +599,7 @@ export async function DELETE(req: Request) {
       message: "Offer removed from your inventory.",
     });
   } catch (error) {
-    console.error("DELETE Seller Offer Error:", error);
+    console.error("DELETE Seller Product Error:", error);
 
     return NextResponse.json(
       { error: "Failed to remove your offer." },

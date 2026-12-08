@@ -7,7 +7,7 @@ import {
   type SellerLedgerOrder,
 } from "@/lib/payments/seller-ledger";
 
-const money = (value: number) => new Prisma.Decimal(value);
+const money = (value: number | string) => new Prisma.Decimal(value);
 
 function createOrder(): SellerLedgerOrder {
   return {
@@ -26,6 +26,7 @@ function createOrder(): SellerLedgerOrder {
       {
         id: "item-1",
         sellerId: "seller-1",
+        storeId: "store-1",
         offerId: "offer-1",
         variantId: "variant-1",
         quantity: 2,
@@ -35,6 +36,10 @@ function createOrder(): SellerLedgerOrder {
           id: "offer-1",
           sellerId: "seller-1",
           variantId: "variant-1",
+          store: {
+            id: "store-1",
+            sellerId: "seller-1",
+          },
           seller: {
             id: "seller-1",
             commissionRate: money(10),
@@ -75,6 +80,7 @@ describe("Seller ledger calculations", () => {
     expect(seller.discountCents).toBe(2000);
     expect(seller.netCents).toBe(18000);
     expect(seller.items[0].commissionCents).toBe(1800);
+    expect(seller.items[0].storeId).toBe("store-1");
   });
 
   it("rejects mismatched discount allocation", () => {
@@ -100,7 +106,7 @@ describe("Seller ledger calculations", () => {
     order.items[0].offer!.sellerId = "seller-2";
 
     expect(() => calculateSellerLedger(order)).toThrow(
-      /Seller ownership validation failed/
+      /Seller or Store ownership validation failed/
     );
   });
 

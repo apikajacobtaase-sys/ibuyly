@@ -1,3 +1,4 @@
+
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
@@ -5,7 +6,7 @@ import { db } from "@/lib/db";
 import { requireAdmin } from "@/lib/admin";
 import { logAudit } from "@/lib/audit";
 import { sendSellerApplicationEmail } from "@/lib/email";
-import { getAppUrl } from "@/lib/app-url";
+
 const QuestionSchema = z.object({
   id: z.string().min(1).max(80),
   question: z.string().trim().min(3).max(500),
@@ -34,6 +35,17 @@ class ApplicationReviewError extends Error {
     super(message);
     this.name = "ApplicationReviewError";
   }
+}
+
+function createStoreSlug(name: string, sellerProfileId: string): string {
+  const slugBase =
+    name
+      .toLowerCase()
+      .trim()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "") || "store";
+
+  return `${slugBase}-${sellerProfileId.toLowerCase()}`;
 }
 
 export async function GET() {
@@ -101,27 +113,41 @@ export async function POST(req: Request) {
 
     if (!validation.success) {
       return NextResponse.json(
-        { error: "Invalid review data", details: validation.error.flatten() },
+        {
+          error: "Invalid review data",
+          details: validation.error.flatten(),
+        },
         { status: 400 }
       );
     }
 
-    const { applicationId, action, reason, notes, questions } = validation.data;
+    const {
+      applicationId,
+      action,
+      reason,
+      notes,
+      questions,
+    } = validation.data;
 
     if (action === "NEEDS_INFO" && (!questions || questions.length === 0)) {
       return NextResponse.json(
-        { error: "Add at least one question before requesting information." },
+        {
+          error: "Add at least one question before requesting information.",
+        },
         { status: 400 }
       );
     }
 
-    if (action === "APPROVE" || action === "REJECT") {
-      if (user.role !== "SUPER_ADMIN") {
-        return NextResponse.json(
-          { error: "Only SUPER_ADMIN can approve or reject seller applications" },
-          { status: 403 }
-        );
-      }
+    if (
+      (action === "APPROVE" || action === "REJECT") &&
+      user.role !== "SUPER_ADMIN"
+    ) {
+      return NextResponse.json(
+        {
+          error: "Only SUPER_ADMIN can approve or reject seller applications",
+        },
+        { status: 403 }
+      );
     }
 
     if (action === "REJECT" && !reason) {
@@ -173,11 +199,12 @@ export async function POST(req: Request) {
             status: { in: REVIEWABLE_STATUSES },
           },
           data: {
-            status: action === "APPROVE"
-              ? "APPROVED"
-              : action === "REJECT"
-                ? "REJECTED"
-                : "NEEDS_INFO",
+            status:
+              action === "APPROVE"
+                ? "APPROVED"
+                : action === "REJECT"
+                  ? "REJECTED"
+                  : "NEEDS_INFO",
             reviewedBy: user.id,
             reviewedAt,
             ...(action === "APPROVE"
@@ -191,7 +218,8 @@ export async function POST(req: Request) {
                     adminNotes: notes || null,
                   }
                 : {
-                    adminNotes: notes || "Additional information requested",
+                    adminNotes:
+                      notes || "Additional information requested",
                     requestedQuestions: questions || [],
                     submittedAnswers: [],
                   }),
@@ -209,7 +237,9 @@ export async function POST(req: Request) {
 
         if (action === "APPROVE") {
           if (application.sellerProfile) {
-            if (application.sellerProfile.userId !== application.userId) {
+            if (
+              application.sellerProfile.userId !== application.userId
+            ) {
               throw new ApplicationReviewError(
                 "Seller profile ownership mismatch",
                 409
@@ -254,36 +284,43 @@ export async function POST(req: Request) {
             sellerProfileId = profile.id;
           }
 
-          await tx.sellerMembership.upsert({
+          if (!sellerProfileId) {
+            throw new ApplicationReviewError(
+              "Unable to establish seller profile ownership.",
+              500
+            );
+          }
+
+          // Every approved seller must have at least one store.
+          // Preserve existing stores and avoid duplicate initialization.
+          const existingStore = await tx.store.findFirst({
             where: {
-              userId_sellerId: {
-                userId: application.userId,
-                sellerId: sellerProfileId,
-              },
-            },
-            update: {
-              role: "OWNER",
-              canManageProducts: true,
-              canManageInventory: true,
-              canManageOrders: true,
-              canViewFinances: true,
-              canManageReviews: true,
-              canManageSettings: true,
-              isActive: true,
-            },
-            create: {
-              userId: application.userId,
               sellerId: sellerProfileId,
-              role: "OWNER",
-              canManageProducts: true,
-              canManageInventory: true,
-              canManageOrders: true,
-              canViewFinances: true,
-              canManageReviews: true,
-              canManageSettings: true,
-              isActive: true,
+            },
+            select: {
+              id: true,
             },
           });
+
+          if (!existingStore) {
+            const storeName =
+              application.businessName.trim() || "My Store";
+
+            await tx.store.create({
+              data: {
+                sellerId: sellerProfileId,
+                name: storeName,
+                slug: createStoreSlug(
+                  storeName,
+                  sellerProfileId
+                ),
+                description: application.description || null,
+              },
+            });
+          }
+
+          // Ownership is derived from SellerProfile.userId.
+          // No redundant OWNER SellerMembership is created.
 
           await tx.sellerApplication.update({
             where: { id: applicationId },
@@ -301,7 +338,9 @@ export async function POST(req: Request) {
             action === "REJECT"
               ? reason
               : action === "NEEDS_INFO"
-                ? notes || questions?.map((item) => item.question).join("; ") || "Please provide additional documentation."
+                ? notes ||
+                  questions?.map((item) => item.question).join("; ") ||
+                  "Please provide additional documentation."
                 : undefined,
         };
       },
@@ -341,7 +380,9 @@ export async function POST(req: Request) {
             type: "SYSTEM",
             title: "Additional information required",
             link: "/account/seller-application",
-            message: result.reason || "Please provide additional information for your seller application.",
+            message:
+              result.reason ||
+              "Please provide additional information for your seller application.",
           },
         });
 
@@ -405,7 +446,10 @@ export async function POST(req: Request) {
       error.code === "P2034"
     ) {
       return NextResponse.json(
-        { error: "The application was modified concurrently. Please refresh and try again." },
+        {
+          error:
+            "The application was modified concurrently. Please refresh and try again.",
+        },
         { status: 409 }
       );
     }

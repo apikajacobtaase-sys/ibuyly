@@ -1,7 +1,9 @@
- import { Prisma } from "@prisma/client";
+
+import { Prisma } from "@prisma/client";
 
 export type SellerItem = {
   id: string;
+  storeId: string | null;
   grossCents: number;
   discountCents: number;
   netCents: number;
@@ -31,6 +33,7 @@ export type SellerLedgerOrder = {
   items: {
     id: string;
     sellerId: string | null;
+    storeId: string | null;
     offerId: string | null;
     variantId: string;
     quantity: number;
@@ -40,6 +43,10 @@ export type SellerLedgerOrder = {
       id: string;
       sellerId: string;
       variantId: string;
+      store: {
+        id: string;
+        sellerId: string;
+      };
       seller: {
         id: string;
         commissionRate: Prisma.Decimal;
@@ -122,7 +129,9 @@ export function allocateCents(
   return allocations;
 }
 
-export function calculateSellerLedger(order: SellerLedgerOrder): Map<string, SellerTotal> {
+export function calculateSellerLedger(
+  order: SellerLedgerOrder
+): Map<string, SellerTotal> {
   if (!order.payment) {
     throw new Error(`Payment missing for order ${order.id}.`);
   }
@@ -142,10 +151,14 @@ export function calculateSellerLedger(order: SellerLedgerOrder): Map<string, Sel
       item.offer.id !== item.offerId ||
       item.offer.sellerId !== item.sellerId ||
       item.offer.seller.id !== item.sellerId ||
-      item.offer.variantId !== item.variantId
+      item.offer.variantId !== item.variantId ||
+      !item.offer.store ||
+      item.offer.store.sellerId !== item.sellerId ||
+      (item.storeId !== null &&
+        item.storeId !== item.offer.store.id)
     ) {
       throw new Error(
-        `Seller ownership validation failed for item ${item.id}.`
+        `Seller or Store ownership validation failed for item ${item.id}.`
       );
     }
 
@@ -185,7 +198,8 @@ export function calculateSellerLedger(order: SellerLedgerOrder): Map<string, Sel
     }
 
     const netCents = grossCents - discountCents;
-    const commissionRate = item.offer.seller.commissionRate.toNumber();
+    const commissionRate =
+      item.offer.seller.commissionRate.toNumber();
 
     if (
       !Number.isFinite(commissionRate) ||
@@ -221,6 +235,7 @@ export function calculateSellerLedger(order: SellerLedgerOrder): Map<string, Sel
 
     seller.items.push({
       id: item.id,
+      storeId: item.storeId ?? null,
       grossCents,
       discountCents,
       netCents,

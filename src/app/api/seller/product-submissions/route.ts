@@ -1,5 +1,5 @@
  import { db } from "@/lib/db";
- import { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { authorizeSeller } from "@/lib/seller-auth";
 import { NextResponse } from "next/server";
 import { z } from "zod";
@@ -14,11 +14,25 @@ const SubmissionSchema = z.object({
   sellerSku: z.string().trim().min(2).max(100).optional().or(z.literal("")),
   images: z.array(
     z.object({
-      url: z.string().url(),
+      url: z.string().url().refine(
+  (value) => {
+    try {
+      const url = new URL(value);
+      return (
+        url.protocol === "https:" &&
+        url.hostname === "res.cloudinary.com" &&
+        url.pathname.includes("/ibuy/product-submissions/")
+      );
+    } catch {
+      return false;
+    }
+  },
+  { message: "Images must be uploaded through iBUY's image uploader." }
+),
       altText: z.string().max(300).optional().nullable(),
     })
   ).min(1).max(10),
-    aiQualityScore: z.number().int().min(0).max(100).optional(),
+  aiQualityScore: z.number().int().min(0).max(100).optional(),
   aiSuggestions: z.array(z.string().max(300)).max(5).optional(),
   attributes: z.record(z.string(), z.unknown()).optional(),
   semanticTags: z.array(z.string().min(1).max(60)).max(20).optional(),
@@ -27,11 +41,30 @@ const SubmissionSchema = z.object({
 export async function GET() {
   try {
     const auth = await authorizeSeller("manage_products");
+
     if (!auth.authorized) return auth.response;
+
+    const offers = await db.sellerOffer.findMany({
+      where: { storeId: auth.storeId },
+      select: {
+        variantId: true,
+        id: true,
+        status: true,
+        price: true,
+        stockQuantity: true,
+      },
+    });
+
+    const variantIds = offers.map((offer) => offer.variantId);
 
     const products = await db.product.findMany({
       where: {
         submittedBySellerId: auth.sellerId,
+        variants: {
+          some: {
+            id: { in: variantIds },
+          },
+        },
       },
       select: {
         id: true,
@@ -45,20 +78,14 @@ export async function GET() {
           select: { name: true },
         },
         variants: {
+          where: {
+            id: { in: variantIds },
+          },
           select: {
             id: true,
             sku: true,
             price: true,
             stockQuantity: true,
-            sellerOffers: {
-              where: { sellerId: auth.sellerId },
-              select: {
-                id: true,
-                status: true,
-                price: true,
-                stockQuantity: true,
-              },
-            },
           },
         },
         images: {
@@ -73,21 +100,32 @@ export async function GET() {
       orderBy: { createdAt: "desc" },
     });
 
+    const offersByVariant = new Map(
+      offers.map((offer) => [offer.variantId, offer])
+    );
+
     return NextResponse.json({
       submissions: products.map((product) => ({
         ...product,
-        variants: product.variants.map((variant) => ({
-          ...variant,
-          price: Number(variant.price),
-          sellerOffers: variant.sellerOffers.map((offer) => ({
-            ...offer,
-            price: Number(offer.price),
-          })),
-        })),
+        variants: product.variants.map((variant) => {
+          const offer = offersByVariant.get(variant.id);
+
+          return {
+            ...variant,
+            price: Number(variant.price),
+            sellerOffers: offer
+              ? [{
+                  ...offer,
+                  price: Number(offer.price),
+                }]
+              : [],
+          };
+        }),
       })),
     });
   } catch (error) {
     console.error("Seller submissions GET error:", error);
+
     return NextResponse.json(
       { error: "Failed to retrieve product submissions." },
       { status: 500 }
@@ -98,6 +136,7 @@ export async function GET() {
 export async function POST(req: Request) {
   try {
     const auth = await authorizeSeller("manage_products");
+
     if (!auth.authorized) return auth.response;
 
     const body = await req.json();
@@ -113,19 +152,19 @@ export async function POST(req: Request) {
       );
     }
 
-   const {
-  title,
-  description,
-  categoryId,
-  price,
-  stockQuantity,
-  sellerSku,
-  images,
-  aiQualityScore,
-  aiSuggestions,
-  attributes,
-  semanticTags,
-} = validation.data;
+    const {
+      title,
+      description,
+      categoryId,
+      price,
+      stockQuantity,
+      sellerSku,
+      images,
+      aiQualityScore,
+      aiSuggestions,
+      attributes,
+      semanticTags,
+    } = validation.data;
 
     const category = await db.category.findUnique({
       where: { id: categoryId },
@@ -145,6 +184,13 @@ export async function POST(req: Request) {
         categoryId,
         title: { equals: title, mode: "insensitive" },
         status: { in: ["PENDING_REVIEW", "ACTIVE"] },
+        variants: {
+          some: {
+            sellerOffers: {
+              some: { storeId: auth.storeId },
+            },
+          },
+        },
       },
       select: { id: true },
     });
@@ -157,14 +203,17 @@ export async function POST(req: Request) {
     }
 
     if (sellerSku) {
-      const existingSku = await db.sellerOffer.findUnique({
-        where: { sellerSku },
+      const existingSku = await db.sellerOffer.findFirst({
+        where: {
+          sellerSku,
+          storeId: auth.storeId,
+        },
         select: { id: true },
       });
 
       if (existingSku) {
         return NextResponse.json(
-          { error: "This seller SKU is already in use." },
+          { error: "This seller SKU is already in use in this store." },
           { status: 409 }
         );
       }
@@ -193,12 +242,13 @@ export async function POST(req: Request) {
         data: {
           sellerId: auth.sellerId,
           submittedBySellerId: auth.sellerId,
+          submissionStoreId: auth.storeId,
           title,
           description,
           slug,
           categoryId,
           status: "PENDING_REVIEW",
-                    aiQualityScore: aiQualityScore ?? null,
+          aiQualityScore: aiQualityScore ?? null,
           aiSuggestions: aiSuggestions
             ? JSON.stringify(aiSuggestions)
             : null,
@@ -234,6 +284,7 @@ export async function POST(req: Request) {
       await tx.sellerOffer.create({
         data: {
           sellerId: auth.sellerId,
+          storeId: auth.storeId,
           variantId: variant.id,
           price,
           stockQuantity,

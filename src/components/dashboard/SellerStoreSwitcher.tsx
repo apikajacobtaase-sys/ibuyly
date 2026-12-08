@@ -1,13 +1,14 @@
-"use client";
+ "use client";
 
 import { useEffect, useState } from "react";
 import { Store, ChevronDown, Loader2 } from "lucide-react";
 
 interface SellerStore {
   id: string;
-  businessName: string;
+  name: string;
   businessType: string;
   logoUrl: string | null;
+  sellerId: string;
   accessRole: string;
   isOwner: boolean;
   permissions: {
@@ -46,7 +47,7 @@ export default function SellerStoreSwitcher() {
         };
 
         if (!response.ok) {
-          throw new Error(data.error || "Failed to load seller stores.");
+          throw new Error(data.error || "Failed to load stores.");
         }
 
         if (cancelled) return;
@@ -71,8 +72,8 @@ export default function SellerStoreSwitcher() {
     };
   }, []);
 
-  async function handleStoreChange(sellerId: string) {
-    if (!sellerId || sellerId === selectedStoreId) return;
+  async function handleStoreChange(storeId: string) {
+    if (!storeId || storeId === selectedStoreId) return;
 
     setSaving(true);
     setError("");
@@ -83,7 +84,7 @@ export default function SellerStoreSwitcher() {
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ sellerId }),
+        body: JSON.stringify({ storeId }),
       });
 
       const data = await response.json();
@@ -92,7 +93,7 @@ export default function SellerStoreSwitcher() {
         throw new Error(data.error || "Could not switch stores.");
       }
 
-      setSelectedStoreId(sellerId);
+      setSelectedStoreId(storeId);
       window.location.reload();
     } catch (err) {
       setError(
@@ -106,7 +107,7 @@ export default function SellerStoreSwitcher() {
     return (
       <div className="mb-4 flex items-center gap-2 rounded-xl border border-gray-200 bg-white p-3 text-sm text-gray-500">
         <Loader2 className="h-4 w-4 animate-spin" />
-        Loading seller stores...
+        Loading stores...
       </div>
     );
   }
@@ -119,7 +120,7 @@ export default function SellerStoreSwitcher() {
 
   return (
     <section
-      aria-label="Active seller store"
+      aria-label="Active store"
       aria-busy={saving}
       className="mb-4 rounded-xl border border-gray-200 bg-white p-3 shadow-sm"
     >
@@ -139,13 +140,13 @@ export default function SellerStoreSwitcher() {
 
         <div className="min-w-0 flex-1">
           <p className="text-xs font-medium text-gray-500">
-            ACTIVE SELLER STORE
+            ACTIVE STORE
           </p>
 
           {selectedStore ? (
             <>
               <p className="truncate text-sm font-semibold text-gray-900">
-                {selectedStore.businessName}
+                {selectedStore.name}
               </p>
               <p className="text-xs text-gray-500">
                 {selectedStore.accessRole.replace("_", " ")}
@@ -178,7 +179,7 @@ export default function SellerStoreSwitcher() {
             )}
 
             <select
-              aria-label="Select seller store"
+              aria-label="Select store"
               value={selectedStoreId}
               disabled={saving}
               onChange={(event) => handleStoreChange(event.target.value)}
@@ -189,7 +190,7 @@ export default function SellerStoreSwitcher() {
               </option>
               {stores.map((store) => (
                 <option key={store.id} value={store.id}>
-                  {store.businessName}
+                  {store.name}
                 </option>
               ))}
             </select>

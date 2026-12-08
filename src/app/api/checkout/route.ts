@@ -1,4 +1,4 @@
- import { db } from "@/lib/db";
+import { db } from "@/lib/db";
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
@@ -35,7 +35,6 @@ const checkoutSchema = z
         landmark: z.string().trim().max(300).optional(),
         street: z.string().trim().min(1).max(500),
         instructions: z.string().trim().max(1000).optional(),
-
       })
       .strict(),
   })
@@ -124,14 +123,12 @@ export async function POST(req: Request) {
   try {
     const session = await getServerSession(authOptions);
 
-
-
-if (!session?.user?.id) {
-  return NextResponse.json(
-    { error: "Please sign in before checking out." },
-    { status: 401 }
-  );
-}
+    if (!session?.user?.id) {
+      return NextResponse.json(
+        { error: "Please sign in before checking out." },
+        { status: 401 }
+      );
+    }
 
     let rawBody: unknown;
 
@@ -159,29 +156,31 @@ if (!session?.user?.id) {
 
     const input = parsed.data;
     const paymentMethod = input.paymentMethod;
+    const paystackSecret = process.env.PAYSTACK_SECRET_KEY;
+    const appUrl = process.env.NEXTAUTH_URL;
 
-const paystackSecret = process.env.PAYSTACK_SECRET_KEY;
-const appUrl = process.env.NEXTAUTH_URL;
+    if (paymentMethod === "PAYSTACK") {
+      if (!session.user.email) {
+        throw new CheckoutError(
+          "Your account needs a valid email address to make a payment.",
+          400
+        );
+      }
 
-if (paymentMethod === "PAYSTACK") {
-  if (!session.user.email) {
-    throw new CheckoutError(
-      "Your account needs a valid email address to make a payment.",
-      400
-    );
-  }
+      if (!paystackSecret || !appUrl) {
+        throw new CheckoutError(
+          "Online payment is temporarily unavailable.",
+          503
+        );
+      }
+    }
 
-  if (!paystackSecret || !appUrl) {
-    throw new CheckoutError(
-      "Online payment is temporarily unavailable.",
-      503
-    );
-  }
-}
     const userId = session.user.id;
     const now = new Date();
 
     // 1. Load only the signed-in user's submitted cart items.
+    // Load both seller relations so store ownership and eligibility
+    // can be verified against authoritative database records.
     const cartItems = await db.cartItem.findMany({
       where: {
         id: { in: input.cartItemIds },
@@ -211,7 +210,25 @@ if (paymentMethod === "PAYSTACK") {
               },
             },
             seller: {
-              select: { id: true },
+              select: {
+                id: true,
+                isActive: true,
+                verificationStatus: true,
+              },
+            },
+            store: {
+              select: {
+                id: true,
+                sellerId: true,
+                isActive: true,
+                seller: {
+                  select: {
+                    id: true,
+                    isActive: true,
+                    verificationStatus: true,
+                  },
+                },
+              },
             },
           },
         },
@@ -225,7 +242,8 @@ if (paymentMethod === "PAYSTACK") {
       );
     }
 
-    // 2. Validate products, offers and quantities.
+    // 2. Validate offers, store ownership, seller eligibility,
+    // products and quantities before calculating the order.
     for (const item of cartItems) {
       const offer = item.offer;
 
@@ -233,6 +251,30 @@ if (paymentMethod === "PAYSTACK") {
         throw new CheckoutError(
           "One or more items are no longer available. Refresh your cart.",
           400
+        );
+      }
+
+      const store = offer.store;
+      const seller = offer.seller;
+      const storeSeller = store?.seller;
+
+      if (
+        !store ||
+        !seller ||
+        !storeSeller ||
+        !store.isActive ||
+        !seller.isActive ||
+        seller.verificationStatus !== "VERIFIED" ||
+        !storeSeller.isActive ||
+        storeSeller.verificationStatus !== "VERIFIED" ||
+        seller.id !== offer.sellerId ||
+        storeSeller.id !== offer.sellerId ||
+        store.sellerId !== offer.sellerId ||
+        store.id !== offer.storeId
+      ) {
+        throw new CheckoutError(
+          "One or more stores are currently unavailable. Please refresh your cart.",
+          409
         );
       }
 
@@ -309,18 +351,18 @@ if (paymentMethod === "PAYSTACK") {
     // 4. Validate the selected delivery locality and active zone.
     const zoneLocality = await db.deliveryZoneLocality.findFirst({
       where: {
-  localityId: input.localityId,
-  locality: {
-    isActive: true,
-    district: {
-      isActive: true,
-      region: {
-        isActive: true,
+        localityId: input.localityId,
+        locality: {
+          isActive: true,
+          district: {
+            isActive: true,
+            region: {
+              isActive: true,
+            },
+          },
+        },
+        deliveryZone: { status: "ACTIVE" },
       },
-    },
-  },
-  deliveryZone: { status: "ACTIVE" },
-},
       include: {
         deliveryZone: true,
         locality: {
@@ -339,24 +381,24 @@ if (paymentMethod === "PAYSTACK") {
         400
       );
     }
-  const zone = zoneLocality.deliveryZone;
 
-if (paymentMethod === "COD" && !zone.codEnabled) {
-  throw new CheckoutError(
-    "Cash on Delivery is unavailable at this location.",
-    400
-  );
-}
+    const zone = zoneLocality.deliveryZone;
 
-if (paymentMethod === "PAYSTACK" && !zone.onlinePayEnabled) {
-  throw new CheckoutError(
-    "Online payment is unavailable at this location.",
-    400
-  );
-}
-    const deliveryFeeCents = toCents(
-      zoneLocality.deliveryZone.baseDeliveryFee
-    );
+    if (paymentMethod === "COD" && !zone.codEnabled) {
+      throw new CheckoutError(
+        "Cash on Delivery is unavailable at this location.",
+        400
+      );
+    }
+
+    if (paymentMethod === "PAYSTACK" && !zone.onlinePayEnabled) {
+      throw new CheckoutError(
+        "Online payment is unavailable at this location.",
+        400
+      );
+    }
+
+    const deliveryFeeCents = toCents(zone.baseDeliveryFee);
 
     // 5. Calculate merchandise totals using authoritative prices.
     let subtotalCents = 0;
@@ -380,8 +422,9 @@ if (paymentMethod === "PAYSTACK" && !zone.onlinePayEnabled) {
     if (!Number.isSafeInteger(subtotalCents)) {
       throw new CheckoutError("The order total is too large.", 400);
     }
-        // Enforce the delivery zone's minimum merchandise order value.
-    const minOrderValue = zoneLocality.deliveryZone.minOrderValue;
+
+    // Enforce the delivery zone's minimum merchandise order value.
+    const minOrderValue = zone.minOrderValue;
 
     if (
       minOrderValue !== null &&
@@ -574,12 +617,36 @@ if (paymentMethod === "PAYSTACK" && !zone.onlinePayEnabled) {
         for (const item of cartItems) {
           const offer = item.offer!;
 
-          // Reserve normal seller inventory.
+          // Revalidate the exact offer, store, and both seller relations
+          // in the same atomic operation that reserves its inventory.
           const stockUpdate = await tx.sellerOffer.updateMany({
             where: {
               id: offer.id,
+              sellerId: offer.sellerId,
+              storeId: offer.storeId,
               status: "ACTIVE",
               stockQuantity: { gte: item.quantity },
+              store: {
+                is: {
+                  id: offer.storeId,
+                  sellerId: offer.sellerId,
+                  isActive: true,
+                  seller: {
+                    is: {
+                      id: offer.sellerId,
+                      isActive: true,
+                      verificationStatus: "VERIFIED",
+                    },
+                  },
+                },
+              },
+              seller: {
+                is: {
+                  id: offer.sellerId,
+                  isActive: true,
+                  verificationStatus: "VERIFIED",
+                },
+              },
             },
             data: {
               stockQuantity: { decrement: item.quantity },
@@ -588,7 +655,7 @@ if (paymentMethod === "PAYSTACK" && !zone.onlinePayEnabled) {
 
           if (stockUpdate.count !== 1) {
             throw new CheckoutError(
-              `There is insufficient stock for "${offer.variant.product.title}". Refresh your cart.`,
+              `There is insufficient stock or the store is no longer eligible for "${offer.variant.product.title}". Refresh your cart.`,
               409
             );
           }
@@ -664,14 +731,14 @@ if (paymentMethod === "PAYSTACK" && !zone.onlinePayEnabled) {
 
             payment: {
               create: {
-              provider:
-  paymentMethod === "COD"
-    ? "CASH_ON_DELIVERY"
-    : "PAYSTACK",
-paymentMethod,
-status: "PENDING",
-amount: finalTotal,
-currency: "GHS",
+                provider:
+                  paymentMethod === "COD"
+                    ? "CASH_ON_DELIVERY"
+                    : "PAYSTACK",
+                paymentMethod,
+                status: "PENDING",
+                amount: finalTotal,
+                currency: "GHS",
               },
             },
 
@@ -689,10 +756,15 @@ currency: "GHS",
                     itemDiscountCents.get(item.id) ?? 0
                   ),
                   sellerId: offer.sellerId,
+                  storeId: offer.storeId,
                   offer: { connect: { id: offer.id } },
                   ...(pricing.flashDealId
-  ? { flashDeal: { connect: { id: pricing.flashDealId } } }
-  : {}),
+                    ? {
+                        flashDeal: {
+                          connect: { id: pricing.flashDealId },
+                        },
+                      }
+                    : {}),
                   status: "PENDING",
                 };
               }),
@@ -705,25 +777,27 @@ currency: "GHS",
         timeout: 20000,
       }
     );
-    // Complete COD checkout without initializing Paystack.
-if (paymentMethod === "COD") {
-  await db.cartItem.deleteMany({
-    where: {
-      id: { in: input.cartItemIds },
-      cart: { userId },
-    },
-  });
 
-  return NextResponse.json({
-    success: true,
-    orderId: order.id,
-    paymentMethod: "COD",
-    subtotal: centsToAmount(subtotalCents),
-    deliveryFee,
-    discountAmount,
-    total: finalTotal,
-  });
-}
+    // Complete COD checkout without initializing Paystack.
+    if (paymentMethod === "COD") {
+      await db.cartItem.deleteMany({
+        where: {
+          id: { in: input.cartItemIds },
+          cart: { userId },
+        },
+      });
+
+      return NextResponse.json({
+        success: true,
+        orderId: order.id,
+        paymentMethod: "COD",
+        subtotal: centsToAmount(subtotalCents),
+        deliveryFee,
+        discountAmount,
+        total: finalTotal,
+      });
+    }
+
     const localReference = `ORD-${order.id}`;
 
     // 9. Persist the expected Paystack reference before initialization.
@@ -873,8 +947,17 @@ if (paymentMethod === "COD") {
             });
 
             for (const item of cartItems) {
+              const offer = item.offer!;
+
+              // Restore inventory to the exact offer/store reservation.
+              // Do not require the store to remain active: restoration
+              // must still work if it was suspended after reservation.
               await tx.sellerOffer.updateMany({
-                where: { id: item.offer!.id },
+                where: {
+                  id: offer.id,
+                  sellerId: offer.sellerId,
+                  storeId: offer.storeId,
+                },
                 data: {
                   stockQuantity: { increment: item.quantity },
                 },

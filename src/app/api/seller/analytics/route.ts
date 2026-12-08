@@ -1,4 +1,4 @@
-import { db } from "@/lib/db";
+ import { db } from "@/lib/db";
 import { NextResponse } from "next/server";
 import { authorizeSeller } from "@/lib/seller-auth";
 
@@ -14,15 +14,22 @@ const REVENUE_STATUSES = [
 export async function GET() {
   try {
     const access = await authorizeSeller("view_finances");
-    if (!access.authorized) return access.response;
 
-    const sellerId = access.sellerId;
+    if (!access.authorized) {
+      return access.response;
+    }
 
-    const [orderItems, allSellerItems] = await Promise.all([
+    const { sellerId, storeId } = access;
+
+    // Fetch only order items belonging to the selected store.
+    const [orderItems, allStoreItems] = await Promise.all([
       db.orderItem.findMany({
         where: {
           sellerId,
-          status: { in: REVENUE_STATUSES },
+          storeId,
+          status: {
+            in: REVENUE_STATUSES,
+          },
         },
         select: {
           id: true,
@@ -32,13 +39,18 @@ export async function GET() {
           price: true,
           quantity: true,
           order: {
-            select: { createdAt: true },
+            select: {
+              createdAt: true,
+            },
           },
         },
       }),
 
       db.orderItem.findMany({
-        where: { sellerId },
+        where: {
+          sellerId,
+          storeId,
+        },
         select: {
           orderId: true,
           status: true,
@@ -46,33 +58,40 @@ export async function GET() {
       }),
     ]);
 
+    // ==========================================
+    // DAILY SALES: LAST 30 DAYS
+    // ==========================================
     const now = new Date();
-    const last30Days: {
-      date: string;
-      sales: number;
-      orders: Set<string>;
-    }[] = [];
+
+    const dailySalesMap = new Map<
+      string,
+      {
+        sales: number;
+        orders: Set<string>;
+      }
+    >();
 
     for (let i = 29; i >= 0; i--) {
       const date = new Date(now);
-      date.setDate(date.getDate() - i);
+      date.setUTCDate(date.getUTCDate() - i);
 
       const dateStr = date.toISOString().split("T")[0];
 
-      last30Days.push({
-        date: dateStr,
+      dailySalesMap.set(dateStr, {
         sales: 0,
         orders: new Set<string>(),
       });
     }
 
     for (const item of orderItems) {
-      const itemTotal = Number(item.price) * item.quantity;
-      const orderDate = item.order.createdAt.toISOString().split("T")[0];
+      const itemTotal =
+        Number(item.price) * item.quantity;
 
-      const dayEntry = last30Days.find(
-        (day) => day.date === orderDate
-      );
+      const orderDate = item.order.createdAt
+        .toISOString()
+        .split("T")[0];
+
+      const dayEntry = dailySalesMap.get(orderDate);
 
       if (dayEntry) {
         dayEntry.sales += itemTotal;
@@ -80,9 +99,20 @@ export async function GET() {
       }
     }
 
+    const dailySales = Array.from(
+      dailySalesMap.entries()
+    ).map(([date, data]) => ({
+      date,
+      sales: Number(data.sales.toFixed(2)),
+      orderCount: data.orders.size,
+    }));
+
+    // ==========================================
+    // ORDER STATUS BREAKDOWN
+    // ==========================================
     const statusOrders = new Map<string, Set<string>>();
 
-    for (const item of allSellerItems) {
+    for (const item of allStoreItems) {
       const status = item.status || "PENDING";
 
       if (!statusOrders.has(status)) {
@@ -98,13 +128,21 @@ export async function GET() {
       statusBreakdown[status] = orderIds.size;
     }
 
+    // ==========================================
+    // TOP-SELLING PRODUCTS
+    // ==========================================
     const productRevenue = new Map<
       string,
-      { title: string; quantity: number; revenue: number }
+      {
+        title: string;
+        quantity: number;
+        revenue: number;
+      }
     >();
 
     for (const item of orderItems) {
       const price = Number(item.price);
+
       const existing = productRevenue.get(item.variantId) || {
         title: item.title,
         quantity: 0,
@@ -117,7 +155,9 @@ export async function GET() {
       productRevenue.set(item.variantId, existing);
     }
 
-    const topProducts = Array.from(productRevenue.values())
+    const topProducts = Array.from(
+      productRevenue.values()
+    )
       .sort((a, b) => b.revenue - a.revenue)
       .slice(0, 5)
       .map((product) => ({
@@ -125,8 +165,12 @@ export async function GET() {
         revenue: Number(product.revenue.toFixed(2)),
       }));
 
+    // ==========================================
+    // STORE PERFORMANCE SUMMARY
+    // ==========================================
     const totalRevenue = orderItems.reduce(
-      (sum, item) => sum + Number(item.price) * item.quantity,
+      (sum, item) =>
+        sum + Number(item.price) * item.quantity,
       0
     );
 
@@ -140,16 +184,19 @@ export async function GET() {
     ).size;
 
     const avgOrderValue =
-      uniqueOrders > 0 ? totalRevenue / uniqueOrders : 0;
+      uniqueOrders > 0
+        ? totalRevenue / uniqueOrders
+        : 0;
 
     return NextResponse.json({
-      dailySales: last30Days.map((day) => ({
-        date: day.date,
-        sales: Number(day.sales.toFixed(2)),
-        orderCount: day.orders.size,
-      })),
+      storeId,
+
+      dailySales,
+
       statusBreakdown,
+
       topProducts,
+
       summary: {
         totalRevenue: Number(totalRevenue.toFixed(2)),
         totalUnitsSold,

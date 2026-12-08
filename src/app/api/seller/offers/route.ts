@@ -1,4 +1,4 @@
-// src/app/api/seller/offers/route.ts
+ // src/app/api/seller/offers/route.ts
 import { db } from "@/lib/db";
 import { NextResponse } from "next/server";
 import { authorizeSeller } from "@/lib/seller-auth";
@@ -12,9 +12,42 @@ const CreateOfferSchema = z.object({
   sellerSku: z.string().trim().max(100).optional().nullable(),
 });
 
+async function authorizeOfferAccess() {
+  const productAccess = await authorizeSeller("manage_products");
+
+  if (!productAccess.authorized) {
+    return { authorized: false as const, response: productAccess.response };
+  }
+
+  const inventoryAccess = await authorizeSeller(
+    "manage_inventory",
+    productAccess.sellerId
+  );
+
+  if (!inventoryAccess.authorized) {
+    return { authorized: false as const, response: inventoryAccess.response };
+  }
+
+  if (inventoryAccess.storeId !== productAccess.storeId) {
+    return {
+      authorized: false as const,
+      response: NextResponse.json(
+        { error: "Store authorization mismatch." },
+        { status: 403 }
+      ),
+    };
+  }
+
+  return {
+    authorized: true as const,
+    sellerId: productAccess.sellerId,
+    storeId: productAccess.storeId,
+  };
+}
+
 export async function GET(req: Request) {
   try {
-    const access = await authorizeSeller("manage_products");
+    const access = await authorizeOfferAccess();
 
     if (!access.authorized) {
       return access.response;
@@ -32,7 +65,7 @@ export async function GET(req: Request) {
 
     const offers = await db.sellerOffer.findMany({
       where: {
-        sellerId: access.sellerId,
+        storeId: access.storeId,
       },
       include: {
         variant: {
@@ -92,20 +125,10 @@ export async function GET(req: Request) {
 
 export async function POST(req: Request) {
   try {
-    const access = await authorizeSeller("manage_products");
+    const access = await authorizeOfferAccess();
 
     if (!access.authorized) {
       return access.response;
-    }
-
-    // Creating an offer also changes its stock quantity.
-    const inventoryAccess = await authorizeSeller(
-      "manage_inventory",
-      access.sellerId
-    );
-
-    if (!inventoryAccess.authorized) {
-      return inventoryAccess.response;
     }
 
     let body: unknown;
@@ -151,10 +174,10 @@ export async function POST(req: Request) {
       );
     }
 
-    await db.sellerOffer.upsert({
+    const offer = await db.sellerOffer.upsert({
       where: {
-        sellerId_variantId: {
-          sellerId: access.sellerId,
+        storeId_variantId: {
+          storeId: access.storeId,
           variantId,
         },
       },
@@ -167,6 +190,7 @@ export async function POST(req: Request) {
       },
       create: {
         sellerId: access.sellerId,
+        storeId: access.storeId,
         variantId,
         price,
         stockQuantity,
@@ -179,6 +203,8 @@ export async function POST(req: Request) {
     return NextResponse.json({
       success: true,
       message: "Stock added successfully",
+      offerId: offer.id,
+      storeId: offer.storeId,
     });
   } catch (error) {
     console.error("Create offer error:", error);
