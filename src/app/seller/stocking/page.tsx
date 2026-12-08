@@ -239,7 +239,7 @@ export default function StockingPage() {
                               {variant.sku || "No SKU"} 
                               {variant.attributes && typeof variant.attributes === 'object' && Object.values(variant.attributes)[0] && ` â€¢ ${Object.values(variant.attributes)[0]}`}
                             </p>
-                            <p className="text-xs text-green-700 font-semibold">Catalogue Base: GHâ‚µ {Number(variant.price).toFixed(2)}</p>
+                            <p className="text-xs text-green-700 font-semibold">Catalogue Base: GHS {Number(variant.price).toFixed(2)}</p>
                           </div>
                           <button
                             onClick={() => openAddModal(product, variant)}

@@ -181,12 +181,13 @@ model Payout {
   paymentMethod  String?       @map("payment_method")
   paymentDetails Json?         @map("payment_details")
   processedAt    DateTime?     @map("processed_at")
-  paidAt DateTime? @map("paid_at")
+  paidAt         DateTime?     @map("paid_at")
   processedBy    String?       @map("processed_by")
   notes          String?
   createdAt      DateTime      @default(now()) @map("created_at")
   updatedAt      DateTime      @updatedAt @map("updated_at")
   seller         SellerProfile @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+
   @@index([sellerId])
   @@index([status])
   @@map("payouts")
@@ -195,6 +196,7 @@ model Payout {
 model Category {
   id                    String                 @id @default(cuid())
   name                  String
+  slug                  String                 @unique
   iconUrl               String?                @map("icon_url")
   parentId              String?                @map("parent_id")
   relevantGoals         Json?                  @map("relevant_goals")
