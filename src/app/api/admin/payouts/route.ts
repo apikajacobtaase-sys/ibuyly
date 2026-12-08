@@ -72,7 +72,7 @@ export async function GET(req: Request) {
       adminNotes: p.notes,
       requestedAt: p.createdAt,
       processedAt: p.processedAt,
-      paidAt: p.status === "PAID" ? p.processedAt : null,
+      paidAt: p.paidAt,
       seller: {
         businessName: p.seller.businessName,
         email: p.seller.user.email,
@@ -235,6 +235,7 @@ if (status === "PAID" && paymentReference?.trim()) {
         ...(status === "PAID"
           ? { processedBy: user?.id ?? undefined }
           : {}),
+          ...(status === "PAID" ? { paidAt: now } : {}),
         ...(updatedPaymentDetails
           ? { paymentDetails: updatedPaymentDetails }
           : {}),
@@ -258,14 +259,15 @@ if (status === "PAID" && paymentReference?.trim()) {
       // Record the payout deduction exactly once, in the same transaction.
       if (status === "PAID") {
         await tx.sellerFinancialRecord.create({
-          data: {
-            sellerId: payout.sellerId,
-            type: "PAYOUT",
-            amount: -payout.amount,
-            currency: payout.currency,
-            description: `Verified payout ${payout.id}; reference: ${trimmedReference}`,
-          },
-        });
+  data: {
+    sellerId: payout.sellerId,
+    storeId: null,
+    type: "PAYOUT",
+    amount: -payout.amount,
+    currency: payout.currency,
+    description: `Verified seller-account payout ${payout.id}; reference: ${trimmedReference}`,
+  },
+});
       }
       await tx.auditLog.create({
   data: {

@@ -1,5 +1,4 @@
-
-import { db } from "@/lib/db";
+ import { db } from "@/lib/db";
 import { NextResponse } from "next/server";
 import {
   sendShippingUpdateEmail,
@@ -51,7 +50,7 @@ const ALLOWED_TRANSITIONS: Record<string, string[]> = {
 };
 
 // ==========================================
-// GET: Fetch this seller's order items
+// GET: Fetch orders belonging to selected store
 // ==========================================
 export async function GET(req: Request) {
   try {
@@ -96,7 +95,7 @@ export async function GET(req: Request) {
     const skip = (page - 1) * limit;
 
     const itemWhere = {
-      sellerId: access.sellerId,
+      storeId: access.storeId,
       ...(itemStatus !== "ALL" ? { status: itemStatus } : {}),
     };
 
@@ -142,7 +141,7 @@ export async function GET(req: Request) {
           },
           items: {
             where: {
-              sellerId: access.sellerId,
+              storeId: access.storeId,
               ...(itemStatus !== "ALL" ? { status: itemStatus } : {}),
             },
             include: {
@@ -168,6 +167,7 @@ export async function GET(req: Request) {
         skip,
         take: limit,
       }),
+
       db.order.count({
         where: whereClause,
       }),
@@ -256,7 +256,7 @@ export async function GET(req: Request) {
 }
 
 // ==========================================
-// PATCH: Update a seller-owned order item
+// PATCH: Update an order item belonging to selected store
 // ==========================================
 export async function PATCH(req: Request) {
   try {
@@ -296,10 +296,11 @@ export async function PATCH(req: Request) {
       trackingCarrier,
     } = validation.data;
 
+    // Only retrieve an order item belonging to the selected store.
     const orderItem = await db.orderItem.findFirst({
       where: {
         id: itemId,
-        sellerId: access.sellerId,
+        storeId: access.storeId,
       },
       include: {
         order: {
@@ -320,7 +321,7 @@ export async function PATCH(req: Request) {
             },
             items: {
               where: {
-                sellerId: access.sellerId,
+                storeId: access.storeId,
               },
               select: {
                 title: true,
@@ -445,10 +446,11 @@ export async function PATCH(req: Request) {
         : orderItem.trackingCarrier;
 
     const transactionResult = await db.$transaction(async (tx) => {
+      // Recheck store ownership and current status during the update.
       const updated = await tx.orderItem.updateMany({
         where: {
           id: itemId,
-          sellerId: access.sellerId,
+          storeId: access.storeId,
           status: orderItem.status,
         },
         data: updateData,
@@ -469,7 +471,7 @@ export async function PATCH(req: Request) {
         const restored = await tx.sellerOffer.updateMany({
           where: {
             id: orderItem.offerId,
-            sellerId: access.sellerId,
+            storeId: access.storeId,
           },
           data: {
             stockQuantity: {
@@ -543,7 +545,10 @@ export async function PATCH(req: Request) {
         });
       }
 
-      // Aggregate fulfilment status across all order items.
+      // IMPORTANT:
+      // Aggregate fulfilment status across ALL order items.
+      // Do not filter this query by storeId because an order
+      // may contain products from multiple stores.
       const orderForAggregation = await tx.order.findUnique({
         where: {
           id: orderItem.order.id,

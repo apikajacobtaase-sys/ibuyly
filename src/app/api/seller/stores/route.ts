@@ -1,56 +1,55 @@
-// src/app/api/seller/stores/route.ts
+ // src/app/api/seller/stores/route.ts
 import { db } from "@/lib/db";
-import { getServerSession } from "next-auth";
 import { NextResponse } from "next/server";
-import { authOptions } from "@/lib/auth";
 import { cookies } from "next/headers";
+import { z } from "zod";
+import { authorizeSeller, ACTIVE_STORE_COOKIE } from "@/lib/seller-auth";
+
+const createStoreSchema = z.object({
+  name: z.string().trim().min(2).max(100),
+  description: z.string().trim().max(1000).optional(),
+  logoUrl: z.string().trim().url().optional().or(z.literal("")),
+});
+
+function createStoreSlug(name: string, sellerId: string) {
+  const slugBase =
+    name
+      .toLowerCase()
+      .trim()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "") || "store";
+
+  return `${slugBase}-${sellerId.toLowerCase()}`;
+}
 
 export async function GET() {
   try {
-    const session = await getServerSession(authOptions);
+    const access = await authorizeSeller();
 
-    if (!session?.user?.id) {
-      return NextResponse.json(
-        { error: "Unauthorized" },
-        { status: 401 }
-      );
+    if (!access.authorized) {
+      return access.response;
     }
 
-    const userId = session.user.id;
+    const userId = access.userId;
 
-    // Revalidate account status before exposing seller stores.
-    const currentUser = await db.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        isActive: true,
-        accountStatus: true,
-      },
-    });
-
-    if (
-      !currentUser ||
-      !currentUser.isActive ||
-      currentUser.accountStatus !== "ACTIVE"
-    ) {
-      return NextResponse.json(
-        { error: "Your account is inactive or unavailable." },
-        { status: 403 }
-      );
-    }
-
-    // Find every active, verified store the user owns or belongs to.
-    const stores = await db.sellerProfile.findMany({
+    const stores = await db.store.findMany({
       where: {
         isActive: true,
-        verificationStatus: "VERIFIED",
+        seller: {
+          isActive: true,
+          verificationStatus: "VERIFIED",
+        },
         OR: [
-          { userId },
+          { seller: { userId } },
           {
             memberships: {
-              some: {
-                userId,
-                isActive: true,
+              some: { userId, isActive: true },
+            },
+          },
+          {
+            seller: {
+              memberships: {
+                some: { userId, isActive: true },
               },
             },
           },
@@ -58,16 +57,31 @@ export async function GET() {
       },
       select: {
         id: true,
-        businessName: true,
-        businessType: true,
+        name: true,
         logoUrl: true,
-        verificationStatus: true,
-        userId: true,
-        memberships: {
-          where: {
-            userId,
-            isActive: true,
+        sellerId: true,
+        createdAt: true,
+        seller: {
+          select: {
+            userId: true,
+            businessType: true,
+            verificationStatus: true,
+            memberships: {
+              where: { userId, isActive: true },
+              select: {
+                role: true,
+                canManageProducts: true,
+                canManageInventory: true,
+                canManageOrders: true,
+                canViewFinances: true,
+                canManageReviews: true,
+                canManageSettings: true,
+              },
+            },
           },
+        },
+        memberships: {
+          where: { userId, isActive: true },
           select: {
             role: true,
             canManageProducts: true,
@@ -79,21 +93,21 @@ export async function GET() {
           },
         },
       },
-      orderBy: {
-        businessName: "asc",
-      },
+      orderBy: { createdAt: "asc" },
     });
 
     const result = stores.map((store) => {
-      const isOwner = store.userId === userId;
-      const membership = store.memberships[0];
+      const isOwner = store.seller.userId === userId;
+      const membership =
+        store.memberships[0] ?? store.seller.memberships[0];
 
       return {
         id: store.id,
-        businessName: store.businessName,
-        businessType: store.businessType,
+        name: store.name,
+        businessType: store.seller.businessType,
         logoUrl: store.logoUrl,
-        verificationStatus: store.verificationStatus,
+        sellerId: store.sellerId,
+        verificationStatus: store.seller.verificationStatus,
         accessRole: isOwner ? "OWNER" : membership?.role ?? "STAFF",
         isOwner,
         permissions: {
@@ -108,28 +122,117 @@ export async function GET() {
     });
 
     const cookieStore = await cookies();
-    const selectedCookie =
-      cookieStore.get("ibuy_active_seller_id")?.value;
+    const selectedCookie = cookieStore.get(ACTIVE_STORE_COOKIE)?.value;
 
-    const validSelectedStoreId =
-      selectedCookie !== undefined
-        ? result.some((store) => store.id === selectedCookie)
-          ? selectedCookie
-          : null
-        : result.length === 1
+    const selectedStoreId =
+      selectedCookie && result.some((store) => store.id === selectedCookie)
+        ? selectedCookie
+        : !selectedCookie && result.length === 1
           ? result[0].id
           : null;
 
     return NextResponse.json({
       stores: result,
       count: result.length,
-      selectedStoreId: validSelectedStoreId,
+      selectedStoreId,
     });
   } catch (error) {
     console.error("Fetch seller stores error:", error);
 
     return NextResponse.json(
       { error: "Failed to fetch seller stores" },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(req: Request) {
+  try {
+    const access = await authorizeSeller();
+
+    if (!access.authorized) {
+      return access.response;
+    }
+
+    if (!access.isOwner) {
+      return NextResponse.json(
+        { error: "Only the seller account owner can create stores." },
+        { status: 403 }
+      );
+    }
+
+    const parsed = createStoreSchema.safeParse(await req.json());
+
+    if (!parsed.success) {
+      return NextResponse.json(
+        {
+          error: "Invalid store details.",
+          details: parsed.error.flatten(),
+        },
+        { status: 400 }
+      );
+    }
+
+    const { name, description, logoUrl } = parsed.data;
+
+    const slug = createStoreSlug(name, access.sellerId);
+
+    const existingStore = await db.store.findUnique({
+      where: { slug },
+      select: { id: true },
+    });
+
+    if (existingStore) {
+      return NextResponse.json(
+        { error: "A store with this name already exists for this seller." },
+        { status: 409 }
+      );
+    }
+
+    const store = await db.store.create({
+      data: {
+        sellerId: access.sellerId,
+        name,
+        slug,
+        description: description || null,
+        logoUrl: logoUrl || null,
+      },
+      select: {
+        id: true,
+        sellerId: true,
+        name: true,
+        slug: true,
+        description: true,
+        logoUrl: true,
+        isActive: true,
+        createdAt: true,
+      },
+    });
+
+    return NextResponse.json(
+      {
+        message: "Store created successfully.",
+        store,
+      },
+      { status: 201 }
+    );
+  } catch (error) {
+    console.error("Create seller store error:", error);
+
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code === "P2002"
+    ) {
+      return NextResponse.json(
+        { error: "A store with this name already exists." },
+        { status: 409 }
+      );
+    }
+
+    return NextResponse.json(
+      { error: "Failed to create store." },
       { status: 500 }
     );
   }

@@ -1,4 +1,4 @@
- "use client";
+  "use client";
 
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
@@ -18,11 +18,17 @@ import {
   LockKeyhole,
   Truck,
   Tag,
+  Pencil,
+  ShoppingCart,
+  Check,
 } from "lucide-react";
 import { useCartStore } from "@/store/cartStore";
 import DeliveryAddressForm from "@/components/checkout/DeliveryAddressForm";
 import PromoCodeInput from "@/components/PromoCodeInput";
 import { useSession } from "next-auth/react";
+
+const ORANGE = "#F7931E";
+const GREEN = "#087A36";
 
 export default function CheckoutPage() {
   const router = useRouter();
@@ -39,7 +45,11 @@ export default function CheckoutPage() {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState(false);
   const [orderId, setOrderId] = useState("");
-const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK");
+
+  const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">(
+    "PAYSTACK"
+  );
+
   const [appliedDiscount, setAppliedDiscount] = useState<{
     code: string;
     amount: number;
@@ -53,6 +63,7 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
     setIsHydrated(true);
   }, []);
 
+  // Synchronize authenticated customer's cart.
   useEffect(() => {
     if (status !== "authenticated") return;
 
@@ -104,6 +115,11 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
   useEffect(() => {
     setAppliedDiscount(null);
   }, [selectedItemsKey]);
+
+  const itemCount = selectedCartItems.reduce(
+    (total, item) => total + item.quantity,
+    0
+  );
 
   const deliveryFee =
     quote?.isServiceable && quote?.minOrderMet
@@ -192,35 +208,48 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
     }
   };
 
+  const canPlaceOrder =
+    !loading &&
+    selectedCartItems.length > 0 &&
+    quote?.isServiceable &&
+    quote?.minOrderMet;
+
+  // Loading screen.
   if (!isHydrated) {
     return (
-      <div className="min-h-screen bg-[#fafafa] flex items-center justify-center">
-        <Loader2 className="w-8 h-8 text-orange-500 animate-spin" />
+      <div className="min-h-screen bg-[#F8FAF8] flex items-center justify-center">
+        <Loader2
+          className="w-8 h-8 animate-spin"
+          style={{ color: ORANGE }}
+        />
       </div>
     );
   }
 
+  // Order success.
   if (success) {
     return (
-      <div className="min-h-screen bg-[#fafafa] flex items-center justify-center p-5">
-        <div className="bg-white rounded-3xl border border-gray-100 shadow-xl shadow-gray-200/50 p-8 max-w-md w-full text-center">
-          <div className="w-20 h-20 bg-green-50 text-green-600 rounded-full flex items-center justify-center mx-auto mb-6">
+      <div className="min-h-screen bg-[#F8FAF8] flex items-center justify-center p-5">
+        <div className="bg-white rounded-3xl border border-gray-100 shadow-xl p-8 max-w-md w-full text-center">
+          <div className="w-20 h-20 bg-green-50 text-green-600 rounded-3xl flex items-center justify-center mx-auto mb-6">
             <CheckCircle2 className="w-10 h-10" />
           </div>
 
-         <p className="text-xs font-bold uppercase tracking-widest text-green-600 mb-2">
-  {paymentMethod === "COD" ? "Order placed successfully" : "Order confirmed"}
-</p>
+          <p className="text-xs font-bold uppercase tracking-widest text-green-600 mb-2">
+            {paymentMethod === "COD"
+              ? "Order placed successfully"
+              : "Order confirmed"}
+          </p>
 
-<h1 className="text-3xl font-extrabold text-gray-900 mb-3">
-  Thank you!
-</h1>
+          <h1 className="text-3xl font-extrabold text-gray-900 mb-3">
+            Thank you!
+          </h1>
 
-<p className="text-sm text-gray-500 leading-relaxed">
-  {paymentMethod === "COD"
-    ? "Your order has been placed successfully. Please prepare to pay when your items are delivered."
-    : "Your payment was successful and your order has been confirmed. We're looking forward to getting your items to you."}
-</p>
+          <p className="text-sm text-gray-500 leading-relaxed">
+            {paymentMethod === "COD"
+              ? "Your order has been placed successfully. Please prepare to pay when your items are delivered."
+              : "Your payment was successful and your order has been confirmed. We're looking forward to getting your items to you."}
+          </p>
 
           <div className="bg-gray-50 rounded-2xl p-4 mt-6 mb-6">
             <p className="text-xs text-gray-400 mb-1">ORDER REFERENCE</p>
@@ -231,7 +260,8 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
 
           <Link
             href="/account/orders"
-            className="flex items-center justify-center gap-2 w-full bg-orange-500 hover:bg-orange-600 text-white font-bold py-4 rounded-xl transition-colors"
+            className="flex items-center justify-center gap-2 w-full text-white font-bold py-4 rounded-xl transition-colors"
+            style={{ backgroundColor: ORANGE }}
           >
             View My Orders
             <ChevronRight className="w-4 h-4" />
@@ -239,7 +269,7 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
 
           <Link
             href="/"
-            className="block mt-4 text-sm font-semibold text-gray-500 hover:text-orange-600"
+            className="block mt-4 text-sm font-semibold text-gray-500 hover:text-green-700"
           >
             Continue Shopping
           </Link>
@@ -248,9 +278,10 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
     );
   }
 
+  // Empty cart.
   if (selectedCartItems.length === 0) {
     return (
-      <div className="min-h-screen bg-[#fafafa] flex flex-col items-center justify-center p-6 text-center">
+      <div className="min-h-screen bg-[#F8FAF8] flex flex-col items-center justify-center p-6 text-center">
         <div className="w-20 h-20 bg-orange-50 rounded-3xl flex items-center justify-center mb-5">
           <ShoppingBag className="w-9 h-9 text-orange-500" />
         </div>
@@ -260,13 +291,14 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
         </h2>
 
         <p className="text-sm text-gray-500 max-w-xs mb-7">
-          You haven't selected any items for checkout. Head back to your cart
-          and choose what you'd like to purchase.
+          You haven't selected any items for checkout. Return to your cart and
+          choose what you'd like to purchase.
         </p>
 
         <Link
           href="/cart"
-          className="bg-orange-500 hover:bg-orange-600 text-white font-bold py-3.5 px-8 rounded-xl transition-colors"
+          className="text-white font-bold py-3.5 px-8 rounded-xl transition-colors"
+          style={{ backgroundColor: ORANGE }}
         >
           Return to Cart
         </Link>
@@ -275,73 +307,90 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
   }
 
   return (
-    <div className="min-h-screen bg-[#fafafa] pb-28 lg:pb-12">
-      {/* Header */}
+    <div className="min-h-screen bg-[#F8FAF8] pb-28 lg:pb-12">
+      {/* HEADER */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-xl border-b border-gray-100">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <button
-              onClick={() => router.back()}
-              className="w-9 h-9 rounded-full flex items-center justify-center hover:bg-gray-100 transition-colors"
+            <Link
+              href="/cart"
+              aria-label="Return to cart"
+              className="w-9 h-9 rounded-full flex items-center justify-center hover:bg-orange-50 transition-colors"
             >
               <ArrowLeft className="w-5 h-5 text-gray-700" />
-            </button>
-
-            <Link href="/" className="text-2xl font-black tracking-tight">
-              <span className="text-orange-500">i</span>
-              <span className="text-gray-900">BUY</span>
             </Link>
 
-            <div className="hidden sm:block w-px h-6 bg-gray-200 mx-1" />
+            <Link href="/" className="flex flex-col leading-none">
+              <span className="text-2xl font-black tracking-tight">
+                <span style={{ color: ORANGE }}>i</span>
+                <span className="text-gray-900">BUY</span>
+              </span>
+              <span
+                className="text-[8px] font-extrabold tracking-[0.25em] ml-4"
+                style={{ color: GREEN }}
+              >
+                AFRICA
+              </span>
+            </Link>
 
-            <h1 className="hidden sm:block text-sm font-bold text-gray-800">
+            <div className="hidden sm:block w-px h-7 bg-gray-200 mx-2" />
+
+            <span className="hidden sm:block text-sm font-bold text-gray-800">
               Secure Checkout
-            </h1>
+            </span>
           </div>
 
-          <div className="flex items-center gap-2 text-xs font-semibold text-green-600">
+          <div className="flex items-center gap-2 text-xs font-bold text-green-700 bg-green-50 px-3 py-2 rounded-full">
             <LockKeyhole className="w-4 h-4" />
             <span>Secure Checkout</span>
           </div>
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-6 lg:pt-10">
-        {/* Page heading */}
-        <div className="mb-7">
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-6 lg:pt-9">
+        {/* PAGE HEADING */}
+        <div className="mb-6">
           <div className="flex items-center gap-2 text-xs text-gray-400 mb-3">
             <Link href="/cart" className="hover:text-orange-500">
               Shopping Cart
             </Link>
             <ChevronRight className="w-3 h-3" />
-            <span className="text-orange-600 font-semibold">Checkout</span>
+            <span className="font-bold" style={{ color: ORANGE }}>
+              Checkout
+            </span>
           </div>
 
           <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-gray-900">
             Complete your order
           </h1>
 
-          <p className="text-sm text-gray-500 mt-2">
-            You're just a few steps away from getting your items.
+          <p className="text-sm text-gray-500 mt-1.5">
+            Confirm your delivery details and choose how to pay.
           </p>
         </div>
 
-        {/* Checkout progress */}
-        <div className="bg-white border border-gray-100 rounded-2xl p-4 sm:p-5 mb-7">
+        {/* PROGRESS */}
+        <div className="bg-white border border-gray-100 rounded-2xl p-4 mb-6">
           <div className="flex items-center justify-between max-w-lg mx-auto">
             <div className="flex items-center gap-2">
-              <div className="w-8 h-8 rounded-full bg-orange-500 text-white flex items-center justify-center">
-                <CheckCircle2 className="w-4 h-4" />
+              <div
+                className="w-8 h-8 rounded-full text-white flex items-center justify-center"
+                style={{ backgroundColor: GREEN }}
+              >
+                <Check className="w-4 h-4" />
               </div>
               <span className="text-xs sm:text-sm font-bold text-gray-900">
                 Cart
               </span>
             </div>
 
-            <div className="flex-1 h-px bg-orange-200 mx-3" />
+            <div className="flex-1 h-px bg-green-200 mx-2 sm:mx-3" />
 
             <div className="flex items-center gap-2">
-              <div className="w-8 h-8 rounded-full bg-orange-500 text-white flex items-center justify-center text-xs font-bold">
+              <div
+                className="w-8 h-8 rounded-full text-white flex items-center justify-center text-xs font-bold"
+                style={{ backgroundColor: ORANGE }}
+              >
                 2
               </div>
               <span className="text-xs sm:text-sm font-bold text-orange-600">
@@ -349,7 +398,7 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
               </span>
             </div>
 
-            <div className="flex-1 h-px bg-gray-200 mx-3" />
+            <div className="flex-1 h-px bg-gray-200 mx-2 sm:mx-3" />
 
             <div className="flex items-center gap-2">
               <div className="w-8 h-8 rounded-full bg-gray-100 text-gray-400 flex items-center justify-center text-xs font-bold">
@@ -363,11 +412,11 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
-          {/* Left column */}
-          <div className="lg:col-span-7 space-y-6">
-            {/* Delivery address */}
-            <section className="bg-white border border-gray-100 rounded-2xl overflow-hidden shadow-sm shadow-gray-200/40">
-              <div className="px-5 sm:px-6 py-5 border-b border-gray-100 flex items-center gap-3">
+          {/* LEFT COLUMN */}
+          <div className="lg:col-span-7 space-y-5">
+            {/* DELIVERY INFORMATION */}
+            <section className="bg-white border border-gray-100 rounded-2xl overflow-hidden shadow-sm">
+              <div className="px-5 sm:px-6 py-4 border-b border-gray-100 flex items-center gap-3">
                 <div className="w-10 h-10 rounded-xl bg-orange-50 flex items-center justify-center">
                   <MapPin className="w-5 h-5 text-orange-500" />
                 </div>
@@ -390,98 +439,93 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
               </div>
             </section>
 
-            {/* Order items */}
-            <section className="bg-white border border-gray-100 rounded-2xl overflow-hidden shadow-sm shadow-gray-200/40">
-              <div className="px-5 sm:px-6 py-5 border-b border-gray-100 flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-orange-50 flex items-center justify-center">
-                    <ShoppingBag className="w-5 h-5 text-orange-500" />
+            {/* COMPACT CART REFERENCE */}
+            <section className="bg-white border border-gray-100 rounded-2xl shadow-sm overflow-hidden">
+              <div className="p-5 sm:p-6">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-11 h-11 rounded-xl bg-orange-50 flex items-center justify-center flex-shrink-0">
+                      <ShoppingBag className="w-5 h-5 text-orange-500" />
+                    </div>
+
+                    <div className="min-w-0">
+                      <h2 className="font-extrabold text-gray-900">
+                        Your cart
+                      </h2>
+                      <p className="text-xs text-gray-500 mt-0.5">
+                        {itemCount} {itemCount === 1 ? "item" : "items"} ready
+                        for checkout
+                      </p>
+                    </div>
                   </div>
 
-                  <div>
-                    <h2 className="font-bold text-gray-900">Your order</h2>
-                    <p className="text-xs text-gray-400 mt-0.5">
-                      {selectedCartItems.length}{" "}
-                      {selectedCartItems.length === 1 ? "item" : "items"}{" "}
-                      selected
+                  <Link
+                    href="/cart"
+                    className="flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold text-white shadow-sm hover:brightness-95 active:scale-[0.98] transition-all flex-shrink-0"
+                    style={{ backgroundColor: ORANGE }}
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    Edit Cart
+                  </Link>
+                </div>
+
+                <div className="mt-4 pt-4 border-t border-gray-100 flex items-center justify-between gap-3">
+                  <div className="flex items-center -space-x-2">
+                    {selectedCartItems.slice(0, 4).map((item) => (
+                      <div
+                        key={item.id}
+                        className="w-10 h-10 rounded-xl border-2 border-white bg-gray-50 overflow-hidden flex items-center justify-center"
+                      >
+                        {item.imageUrl ? (
+                          <img
+                            src={item.imageUrl}
+                            alt={item.title}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <ShoppingBag className="w-4 h-4 text-gray-300" />
+                        )}
+                      </div>
+                    ))}
+
+                    {selectedCartItems.length > 4 && (
+                      <div className="w-10 h-10 rounded-xl border-2 border-white bg-green-50 text-green-700 flex items-center justify-center text-[10px] font-extrabold">
+                        +{selectedCartItems.length - 4}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="text-right">
+                    <p className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold">
+                      Items subtotal
+                    </p>
+                    <p className="text-base font-extrabold text-gray-900">
+                      GH₵ {selectedTotal.toFixed(2)}
                     </p>
                   </div>
                 </div>
 
                 <Link
                   href="/cart"
-                  className="text-xs font-bold text-orange-600 hover:text-orange-700"
+                  className="mt-4 flex items-center justify-between w-full p-3 rounded-xl bg-green-50 hover:bg-green-100 transition-colors group"
                 >
-                  Edit cart
+                  <span className="flex items-center gap-2 text-xs font-bold text-green-800">
+                    <ShoppingCart className="w-4 h-4" />
+                    Need to change quantities or remove items?
+                  </span>
+                  <span className="flex items-center gap-1 text-xs font-extrabold text-green-800">
+                    Go to cart
+                    <ChevronRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
+                  </span>
                 </Link>
-              </div>
-
-              <div className="divide-y divide-gray-100">
-                {selectedCartItems.map((item) => (
-                  <div
-                    key={item.id}
-                    className="p-4 sm:p-5 flex gap-4 items-center"
-                  >
-                    <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-xl bg-gray-50 border border-gray-100 overflow-hidden flex-shrink-0">
-                      {item.imageUrl ? (
-                        <img
-                          src={item.imageUrl}
-                          alt={item.title}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center text-gray-300">
-                          <ShoppingBag className="w-7 h-7" />
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="flex-1 min-w-0">
-                      <h3 className="text-sm font-bold text-gray-900 line-clamp-2">
-                        {item.title}
-                      </h3>
-
-                      <div className="flex items-center gap-1.5 text-xs text-gray-400 mt-2">
-                        <Store className="w-3.5 h-3.5" />
-                        <span className="truncate">
-                          {item.sellerName || "iBUY Marketplace"}
-                        </span>
-                      </div>
-
-                      <div className="mt-2 flex items-center gap-2">
-                        <span className="text-xs bg-gray-100 rounded-md px-2 py-1 font-semibold text-gray-600">
-                          Qty: {item.quantity}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="text-right flex-shrink-0">
-                      <p className="text-sm sm:text-base font-extrabold text-gray-900">
-                        GH₵ {(item.price * item.quantity).toFixed(2)}
-                      </p>
-                      <p className="text-xs text-gray-400 mt-1">
-                        GH₵ {item.price.toFixed(2)} each
-                      </p>
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="bg-gray-50/70 px-5 py-4 flex items-center justify-between">
-                <span className="text-xs font-semibold text-gray-500">
-                  Items subtotal
-                </span>
-                <span className="text-sm font-extrabold text-gray-900">
-                  GH₵ {selectedTotal.toFixed(2)}
-                </span>
               </div>
             </section>
 
-            {/* Delivery assurance */}
+            {/* DELIVERY ASSURANCE */}
             <div className="grid grid-cols-2 gap-3">
-              <div className="bg-white border border-gray-100 rounded-xl p-4 flex items-center gap-3">
+              <div className="bg-white border border-gray-100 rounded-xl p-3 sm:p-4 flex items-center gap-3">
                 <div className="w-9 h-9 rounded-lg bg-green-50 flex items-center justify-center flex-shrink-0">
-                  <Truck className="w-4 h-4 text-green-600" />
+                  <Truck className="w-4 h-4 text-green-700" />
                 </div>
                 <div>
                   <p className="text-xs font-bold text-gray-800">
@@ -493,7 +537,7 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
                 </div>
               </div>
 
-              <div className="bg-white border border-gray-100 rounded-xl p-4 flex items-center gap-3">
+              <div className="bg-white border border-gray-100 rounded-xl p-3 sm:p-4 flex items-center gap-3">
                 <div className="w-9 h-9 rounded-lg bg-orange-50 flex items-center justify-center flex-shrink-0">
                   <ShieldCheck className="w-4 h-4 text-orange-500" />
                 </div>
@@ -509,29 +553,34 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
             </div>
           </div>
 
-          {/* Right column */}
+          {/* RIGHT COLUMN: PAYMENT SUMMARY */}
           <aside className="lg:col-span-5 lg:sticky lg:top-24">
-            <section className="bg-white border border-gray-100 rounded-2xl overflow-hidden shadow-sm shadow-gray-200/40">
-              <div className="bg-gray-900 px-5 sm:px-6 py-5 text-white">
-                <div className="flex items-center gap-2 mb-1">
-                  <CreditCard className="w-4 h-4 text-orange-400" />
-                  <span className="text-xs font-bold uppercase tracking-wider text-gray-300">
+            <section className="bg-white border border-gray-100 rounded-2xl overflow-hidden shadow-sm">
+              <div
+                className="px-5 sm:px-6 py-5 text-white"
+                style={{
+                  background: `linear-gradient(135deg, ${GREEN}, #075D2B)`,
+                }}
+              >
+                <div className="flex items-center gap-2 mb-2">
+                  <CreditCard className="w-4 h-4 text-orange-300" />
+                  <span className="text-xs font-bold uppercase tracking-wider text-green-100">
                     Payment summary
                   </span>
                 </div>
 
-                <p className="text-3xl font-extrabold tracking-tight mt-2">
+                <p className="text-3xl font-extrabold tracking-tight">
                   GH₵ {finalTotal.toFixed(2)}
                 </p>
 
-                <p className="text-xs text-gray-400 mt-1">
+                <p className="text-xs text-green-100 mt-1">
                   Your total payable amount
                 </p>
               </div>
 
               <div className="p-5 sm:p-6">
-                {/* Promo code */}
-                <div className="mb-6">
+                {/* PROMO CODE */}
+                <div className="mb-5">
                   <div className="flex items-center gap-2 mb-3">
                     <Tag className="w-4 h-4 text-orange-500" />
                     <h3 className="text-sm font-bold text-gray-900">
@@ -553,11 +602,11 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
                   />
                 </div>
 
-                {/* Breakdown */}
-                <div className="space-y-4 border-t border-gray-100 pt-5">
+                {/* PRICE BREAKDOWN */}
+                <div className="space-y-3 border-t border-gray-100 pt-5">
                   <div className="flex justify-between text-sm">
                     <span className="text-gray-500">
-                      Subtotal ({selectedCartItems.length} items)
+                      Subtotal ({itemCount} items)
                     </span>
                     <span className="font-semibold text-gray-900">
                       GH₵ {selectedTotal.toFixed(2)}
@@ -595,13 +644,13 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
                     </div>
                   )}
 
-                  <div className="border-t border-dashed border-gray-200 pt-5 flex justify-between items-center">
+                  <div className="border-t border-dashed border-gray-200 pt-4 flex justify-between items-center gap-3">
                     <div>
                       <p className="font-extrabold text-gray-900">
                         Total to pay
                       </p>
                       <p className="text-[10px] text-gray-400 mt-1">
-                        Inclusive of applicable delivery fees
+                        Including applicable delivery fees
                       </p>
                     </div>
 
@@ -610,66 +659,77 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
                     </p>
                   </div>
                 </div>
-                  {/* Payment method */}
-<div className="mt-6 border-t border-gray-100 pt-5">
-  <h3 className="text-sm font-bold text-gray-900 mb-3">
-    Choose payment method
-  </h3>
 
-  <div className="space-y-3">
-    {quote?.onlinePayEnabled !== false && (
-      <label className={`flex items-center gap-3 p-4 rounded-xl border cursor-pointer ${
-        paymentMethod === "PAYSTACK"
-          ? "border-orange-500 bg-orange-50"
-          : "border-gray-200"
-      }`}>
-        <input
-          type="radio"
-          name="paymentMethod"
-          value="PAYSTACK"
-          checked={paymentMethod === "PAYSTACK"}
-          onChange={() => setPaymentMethod("PAYSTACK")}
-          className="accent-orange-500"
-        />
-        <CreditCard className="w-5 h-5 text-orange-500" />
-        <div>
-          <p className="text-sm font-bold text-gray-900">
-            Pay Online
-          </p>
-          <p className="text-xs text-gray-500">
-            Pay securely through Paystack
-          </p>
-        </div>
-      </label>
-    )}
+                {/* PAYMENT METHOD */}
+                <div className="mt-5 border-t border-gray-100 pt-5">
+                  <h3 className="text-sm font-bold text-gray-900 mb-3">
+                    Choose payment method
+                  </h3>
 
-    {quote?.codEnabled && (
-      <label className={`flex items-center gap-3 p-4 rounded-xl border cursor-pointer ${
-        paymentMethod === "COD"
-          ? "border-orange-500 bg-orange-50"
-          : "border-gray-200"
-      }`}>
-        <input
-          type="radio"
-          name="paymentMethod"
-          value="COD"
-          checked={paymentMethod === "COD"}
-          onChange={() => setPaymentMethod("COD")}
-          className="accent-orange-500"
-        />
-        <Truck className="w-5 h-5 text-green-600" />
-        <div>
-          <p className="text-sm font-bold text-gray-900">
-            Cash on Delivery
-          </p>
-          <p className="text-xs text-gray-500">
-            Pay when your order arrives
-          </p>
-        </div>
-      </label>
-    )}
-  </div>
-</div>
+                  <div className="space-y-3">
+                    {quote?.onlinePayEnabled !== false && (
+                      <label
+                        className={`flex items-center gap-3 p-3.5 rounded-xl border cursor-pointer transition-all ${
+                          paymentMethod === "PAYSTACK"
+                            ? "border-orange-400 bg-orange-50"
+                            : "border-gray-200 hover:border-gray-300"
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="paymentMethod"
+                          value="PAYSTACK"
+                          checked={paymentMethod === "PAYSTACK"}
+                          onChange={() => setPaymentMethod("PAYSTACK")}
+                          className="accent-orange-500"
+                        />
+
+                        <CreditCard className="w-5 h-5 text-orange-500" />
+
+                        <div>
+                          <p className="text-sm font-bold text-gray-900">
+                            Pay Online
+                          </p>
+                          <p className="text-xs text-gray-500">
+                            Pay securely through Paystack
+                          </p>
+                        </div>
+                      </label>
+                    )}
+
+                    {quote?.codEnabled && (
+                      <label
+                        className={`flex items-center gap-3 p-3.5 rounded-xl border cursor-pointer transition-all ${
+                          paymentMethod === "COD"
+                            ? "border-orange-400 bg-orange-50"
+                            : "border-gray-200 hover:border-gray-300"
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="paymentMethod"
+                          value="COD"
+                          checked={paymentMethod === "COD"}
+                          onChange={() => setPaymentMethod("COD")}
+                          className="accent-orange-500"
+                        />
+
+                        <Truck className="w-5 h-5 text-green-700" />
+
+                        <div>
+                          <p className="text-sm font-bold text-gray-900">
+                            Cash on Delivery
+                          </p>
+                          <p className="text-xs text-gray-500">
+                            Pay when your order arrives
+                          </p>
+                        </div>
+                      </label>
+                    )}
+                  </div>
+                </div>
+
+                {/* ERROR MESSAGE */}
                 {error && (
                   <div className="mt-5 p-3.5 bg-red-50 border border-red-100 text-red-700 text-xs rounded-xl flex items-start gap-2">
                     <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
@@ -677,16 +737,16 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
                   </div>
                 )}
 
+                {/* SUBMIT BUTTON */}
                 <form id="checkout-form" onSubmit={handlePlaceOrder}>
                   <button
                     type="submit"
-                    disabled={
-                      loading ||
-                      selectedCartItems.length === 0 ||
-                      !quote?.isServiceable ||
-                      !quote?.minOrderMet
-                    }
-                    className="w-full mt-6 bg-orange-500 hover:bg-orange-600 active:scale-[0.99] text-white font-extrabold py-4 rounded-xl transition-all flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed shadow-lg shadow-orange-500/20"
+                    disabled={!canPlaceOrder}
+                    className="w-full mt-6 text-white font-extrabold py-4 rounded-xl transition-all flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed shadow-lg active:scale-[0.99]"
+                    style={{
+                      backgroundColor: ORANGE,
+                      boxShadow: "0 8px 20px rgba(247,147,30,0.2)",
+                    }}
                   >
                     {loading ? (
                       <Loader2 className="w-5 h-5 animate-spin" />
@@ -695,10 +755,10 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
                     )}
 
                     {loading
-  ? "Processing order..."
-  : paymentMethod === "COD"
-    ? "Place Order"
-    : "Place Order & Pay"}
+                      ? "Processing order..."
+                      : paymentMethod === "COD"
+                        ? "Place Order"
+                        : "Place Order & Pay"}
                   </button>
                 </form>
 
@@ -710,16 +770,16 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
             </section>
 
             <div className="mt-4 text-center text-xs text-gray-400 flex items-center justify-center gap-2">
-              <PackageCheck className="w-4 h-4" />
-              Thank you for shopping with iBUY
+              <PackageCheck className="w-4 h-4 text-green-600" />
+              Thank you for shopping with iBUY Africa
             </div>
           </aside>
         </div>
       </main>
 
-      {/* Mobile checkout bar */}
-      <div className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-gray-200 px-4 py-3 pb-[max(12px,env(safe-area-inset-bottom))]">
-        <div className="max-w-6xl mx-auto flex items-center gap-4">
+      {/* MOBILE FIXED CHECKOUT BAR */}
+      <div className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-xl border-t border-gray-200 px-4 py-3 pb-[max(12px,env(safe-area-inset-bottom))]">
+        <div className="max-w-6xl mx-auto flex items-center gap-3">
           <div className="flex-1 min-w-0">
             <p className="text-[10px] text-gray-400 font-semibold uppercase tracking-wider">
               Total payable
@@ -732,20 +792,18 @@ const [paymentMethod, setPaymentMethod] = useState<"PAYSTACK" | "COD">("PAYSTACK
           <button
             type="submit"
             form="checkout-form"
-            disabled={
-              loading ||
-              selectedCartItems.length === 0 ||
-              !quote?.isServiceable ||
-              !quote?.minOrderMet
-            }
-            className="flex-1 max-w-[210px] bg-orange-500 hover:bg-orange-600 text-white font-bold py-3.5 px-4 rounded-xl flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
+            disabled={!canPlaceOrder}
+            className="flex-1 max-w-[220px] text-white font-bold py-3.5 px-3 rounded-xl flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
+            style={{ backgroundColor: ORANGE }}
           >
             {loading ? (
               <Loader2 className="w-4 h-4 animate-spin" />
             ) : (
-              paymentMethod === "COD" ? "Place Order" : "Place Order & Pay"
+              <>
+                {paymentMethod === "COD" ? "Place Order" : "Place Order & Pay"}
+                <ChevronRight className="w-4 h-4" />
+              </>
             )}
-            {!loading && <ChevronRight className="w-4 h-4" />}
           </button>
         </div>
       </div>

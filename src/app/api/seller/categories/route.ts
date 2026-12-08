@@ -1,8 +1,7 @@
 // src/app/api/categories/route.ts
 import { db } from "@/lib/db";
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { requireAdmin } from "@/lib/admin";
 
 export async function GET() {
   try {
@@ -36,10 +35,8 @@ export async function GET() {
 // ✅ ADD THIS POST HANDLER
 export async function POST(req: Request) {
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.id) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+ const { error } = await requireAdmin();
+if (error) return error;
 
     const body = await req.json();
     const { name, parentId } = body;

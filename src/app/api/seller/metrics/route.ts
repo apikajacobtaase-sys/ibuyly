@@ -1,8 +1,10 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { authorizeSeller } from "@/lib/seller-auth";
-import { checkSellerPermission } from "@/lib/permissions";
-import { calculateSellerBalance } from "@/lib/finance/accounting";
+import {
+  calculateSellerBalance,
+  type FinancialRecordType,
+} from "@/lib/finance/accounting";
 
 export const dynamic = "force-dynamic";
 
@@ -13,130 +15,149 @@ const REVENUE_STATUSES = [
   "DELIVERED",
 ];
 
-const RESERVED_PAYOUT_STATUSES = [
-  "PENDING",
-  "APPROVED",
-  "PROCESSING",
-];
+function amountOf(value: { toNumber(): number } | number): number {
+  return typeof value === "number" ? value : value.toNumber();
+}
+
+function isFinancialRecordType(
+  value: string
+): value is FinancialRecordType {
+  return [
+    "SALE",
+    "FEE",
+    "DISCOUNT",
+    "REFUND",
+    "FEE_REVERSAL",
+    "DISCOUNT_REVERSAL",
+    "ADJUSTMENT",
+    "PAYOUT",
+  ].includes(value);
+}
 
 export async function GET() {
   try {
-    const access = await authorizeSeller("view_finances");
+    const access = await authorizeSeller();
 
     if (!access.authorized) {
       return access.response;
     }
 
-    const [canManageProducts, canManageInventory, seller] =
-      await Promise.all([
-        checkSellerPermission(
-          access.userId,
-          access.sellerId,
-          "manage_products"
-        ),
-        checkSellerPermission(
-          access.userId,
-          access.sellerId,
-          "manage_inventory"
-        ),
-        db.sellerProfile.findFirst({
-          where: {
-            id: access.sellerId,
-            isActive: true,
-            verificationStatus: "VERIFIED",
-          },
-          select: {
-            id: true,
-            businessName: true,
-            commissionRate: true,
-          },
-        }),
-      ]);
+    const permissions = access.permissions;
+    const storeId = access.storeId;
 
-    if (!seller) {
+    if (!storeId) {
       return NextResponse.json(
-        { error: "Verified seller profile not found" },
-        { status: 403 }
+        { error: "No active store selected" },
+        { status: 400 }
       );
     }
 
-    const now = new Date();
-    const chartStart = new Date(now);
-    chartStart.setDate(chartStart.getDate() - 29);
-    chartStart.setHours(0, 0, 0, 0);
-
     const [
+      seller,
       financialRecords,
-      payouts,
       allOrderItems,
       chartOrderItems,
       offers,
     ] = await Promise.all([
-      db.sellerFinancialRecord.findMany({
-        where: { sellerId: seller.id },
+      db.sellerProfile.findFirst({
+        where: {
+          id: access.sellerId,
+          isActive: true,
+          verificationStatus: "VERIFIED",
+        },
         select: {
           id: true,
-          orderId: true,
-          type: true,
-          amount: true,
+          businessName: true,
+          commissionRate: true,
         },
       }),
 
-      db.payout.findMany({
-        where: { sellerId: seller.id },
-        select: {
-          id: true,
-          amount: true,
-          status: true,
-        },
-      }),
-
-      db.orderItem.findMany({
-        where: { sellerId: seller.id },
-        select: {
-          orderId: true,
-          variantId: true,
-          title: true,
-          price: true,
-          quantity: true,
-          status: true,
-          order: {
-            select: { createdAt: true },
-          },
-          variant: {
+      permissions.canViewFinances
+        ? db.sellerFinancialRecord.findMany({
+            where: {
+              sellerId: access.sellerId,
+              storeId,
+            },
             select: {
-              product: {
+              id: true,
+              orderId: true,
+              type: true,
+              amount: true,
+            },
+          })
+        : Promise.resolve([]),
+
+      permissions.canManageOrders || permissions.canManageProducts
+        ? db.orderItem.findMany({
+            where: {
+              sellerId: access.sellerId,
+              storeId,
+            },
+            select: {
+              orderId: true,
+              variantId: true,
+              title: true,
+              price: true,
+              quantity: true,
+              status: true,
+              order: {
                 select: {
-                  title: true,
-                  slug: true,
+                  createdAt: true,
+                },
+              },
+              variant: {
+                select: {
+                  product: {
+                    select: {
+                      title: true,
+                      slug: true,
+                    },
+                  },
                 },
               },
             },
-          },
-        },
-      }),
+          })
+        : Promise.resolve([]),
 
-      db.orderItem.findMany({
-        where: {
-          sellerId: seller.id,
-          status: { in: REVENUE_STATUSES },
-          order: {
-            createdAt: { gte: chartStart },
-          },
-        },
-        select: {
-          orderId: true,
-          price: true,
-          quantity: true,
-          order: {
-            select: { createdAt: true },
-          },
-        },
-      }),
+      permissions.canViewFinances
+        ? (() => {
+            const chartStart = new Date();
+            chartStart.setDate(chartStart.getDate() - 29);
+            chartStart.setHours(0, 0, 0, 0);
 
-      canManageInventory
+            return db.orderItem.findMany({
+              where: {
+                sellerId: access.sellerId,
+                storeId,
+                status: {
+                  in: REVENUE_STATUSES,
+                },
+                order: {
+                  createdAt: {
+                    gte: chartStart,
+                  },
+                },
+              },
+              select: {
+                orderId: true,
+                price: true,
+                quantity: true,
+                order: {
+                  select: {
+                    createdAt: true,
+                  },
+                },
+              },
+            });
+          })()
+        : Promise.resolve([]),
+
+      permissions.canManageInventory
         ? db.sellerOffer.findMany({
-            where: { sellerId: seller.id },
+            where: {
+              sellerId: access.sellerId,
+              storeId,
+            },
             select: {
               id: true,
               sellerSku: true,
@@ -158,39 +179,35 @@ export async function GET() {
         : Promise.resolve([]),
     ]);
 
-    const amountOf = (value: { toNumber(): number } | number) =>
-      typeof value === "number" ? value : value.toNumber();
+    if (!seller) {
+      return NextResponse.json(
+        { error: "Verified seller profile not found" },
+        { status: 403 }
+      );
+    }
 
-    const balance = calculateSellerBalance(
-      financialRecords.map((record) => ({
+    const balanceRecords = financialRecords.map((record) => {
+      if (!isFinancialRecordType(record.type)) {
+        throw new Error(
+          `Unsupported financial record type: ${record.type}`
+        );
+      }
+
+      return {
         id: record.id,
-        type: record.type as
-          | "SALE"
-          | "FEE"
-          | "DISCOUNT"
-          | "REFUND"
-          | "FEE_REVERSAL"
-          | "DISCOUNT_REVERSAL"
-          | "ADJUSTMENT"
-          | "PAYOUT",
+        type: record.type,
         amount: amountOf(record.amount),
-      })),
-      payouts.map((payout) => ({
-        id: payout.id,
-        amount: amountOf(payout.amount),
-        status: payout.status as
-          | "PENDING"
-          | "APPROVED"
-          | "PROCESSING"
-          | "PAID"
-          | "REJECTED"
-          | "FAILED",
-      }))
-    );
+      };
+    });
+
+    const balance = calculateSellerBalance(balanceRecords, []);
 
     const grossRevenue = financialRecords
       .filter((record) => record.type === "SALE")
-      .reduce((sum, record) => sum + amountOf(record.amount), 0);
+      .reduce(
+        (sum, record) => sum + amountOf(record.amount),
+        0
+      );
 
     const revenueItems = allOrderItems.filter((item) =>
       REVENUE_STATUSES.includes(item.status)
@@ -208,19 +225,40 @@ export async function GET() {
 
     const saleOrderIds = new Set(
       financialRecords
-        .filter((record) => record.type === "SALE" && record.orderId)
+        .filter(
+          (record) =>
+            record.type === "SALE" && record.orderId
+        )
         .map((record) => record.orderId as string)
     );
 
     const summary = {
-      grossRevenue: Number(grossRevenue.toFixed(2)),
-      netEarnings: Number(balance.earnedBalance.toFixed(2)),
-      totalOrders: allOrderIds.size,
-      avgOrderValue: saleOrderIds.size > 0
-        ? Number((grossRevenue / saleOrderIds.size).toFixed(2))
+      grossRevenue: permissions.canViewFinances
+        ? Number(grossRevenue.toFixed(2))
         : 0,
-      pendingOrders: pendingOrderIds.size,
-      commissionRate: amountOf(seller.commissionRate),
+
+      netEarnings: permissions.canViewFinances
+        ? Number(balance.earnedBalance.toFixed(2))
+        : 0,
+
+      totalOrders: permissions.canManageOrders
+        ? allOrderIds.size
+        : 0,
+
+      avgOrderValue:
+        permissions.canViewFinances && saleOrderIds.size > 0
+          ? Number(
+              (grossRevenue / saleOrderIds.size).toFixed(2)
+            )
+          : 0,
+
+      pendingOrders: permissions.canManageOrders
+        ? pendingOrderIds.size
+        : 0,
+
+      commissionRate: permissions.canViewFinances
+        ? amountOf(seller.commissionRate)
+        : 0,
     };
 
     const revenueByDay = new Map<
@@ -228,35 +266,41 @@ export async function GET() {
       { revenue: number; orderIds: Set<string> }
     >();
 
-    for (let offset = 0; offset < 30; offset++) {
-      const date = new Date(chartStart);
-      date.setDate(chartStart.getDate() + offset);
+    if (permissions.canViewFinances) {
+      const chartStart = new Date();
+      chartStart.setDate(chartStart.getDate() - 29);
+      chartStart.setHours(0, 0, 0, 0);
 
-      const key = date.toISOString().slice(0, 10);
+      for (let offset = 0; offset < 30; offset++) {
+        const date = new Date(chartStart);
+        date.setDate(chartStart.getDate() + offset);
 
-      revenueByDay.set(key, {
-        revenue: 0,
-        orderIds: new Set(),
-      });
+        const key = date.toISOString().slice(0, 10);
+
+        revenueByDay.set(key, {
+          revenue: 0,
+          orderIds: new Set(),
+        });
+      }
+
+      for (const item of chartOrderItems) {
+        const key = item.order.createdAt.toISOString().slice(0, 10);
+        const day = revenueByDay.get(key);
+
+        if (!day) continue;
+
+        day.revenue += amountOf(item.price) * item.quantity;
+        day.orderIds.add(item.orderId);
+      }
     }
 
-    for (const item of chartOrderItems) {
-      const key = item.order.createdAt.toISOString().slice(0, 10);
-      const day = revenueByDay.get(key);
-
-      if (!day) continue;
-
-      day.revenue += amountOf(item.price) * item.quantity;
-      day.orderIds.add(item.orderId);
-    }
-
-    const revenueChart = Array.from(revenueByDay.entries()).map(
-      ([date, data]) => ({
-        date,
-        revenue: Number(data.revenue.toFixed(2)),
-        orders: data.orderIds.size,
-      })
-    );
+    const revenueChart = Array.from(
+      revenueByDay.entries()
+    ).map(([date, data]) => ({
+      date,
+      revenue: Number(data.revenue.toFixed(2)),
+      orders: data.orderIds.size,
+    }));
 
     const productSales = new Map<
       string,
@@ -265,42 +309,62 @@ export async function GET() {
         title: string;
         slug: string;
         unitsSold: number;
-        revenue: number;
+        revenue?: number;
       }
     >();
 
-    for (const item of revenueItems) {
-      const product = item.variant.product;
-      const existing = productSales.get(item.variantId);
+    if (permissions.canManageProducts) {
+      for (const item of revenueItems) {
+        const product = item.variant.product;
+        const existing = productSales.get(item.variantId);
 
-      if (existing) {
-        existing.unitsSold += item.quantity;
-        existing.revenue += amountOf(item.price) * item.quantity;
-      } else {
-        productSales.set(item.variantId, {
-          id: item.variantId,
-          title: product.title || item.title,
-          slug: product.slug,
-          unitsSold: item.quantity,
-          revenue: amountOf(item.price) * item.quantity,
-        });
+        if (existing) {
+          existing.unitsSold += item.quantity;
+
+          if (permissions.canViewFinances) {
+            existing.revenue =
+              (existing.revenue ?? 0) +
+              amountOf(item.price) * item.quantity;
+          }
+        } else {
+          productSales.set(item.variantId, {
+            id: item.variantId,
+            title: product.title || item.title,
+            slug: product.slug,
+            unitsSold: item.quantity,
+            ...(permissions.canViewFinances
+              ? {
+                  revenue: amountOf(item.price) * item.quantity,
+                }
+              : {}),
+          });
+        }
       }
     }
 
     const topProducts = Array.from(productSales.values())
-      .sort((a, b) => b.revenue - a.revenue)
+      .sort(
+        (a, b) =>
+          (b.revenue ?? b.unitsSold) -
+          (a.revenue ?? a.unitsSold)
+      )
       .slice(0, 10)
       .map((product) => ({
         ...product,
-        revenue: Number(product.revenue.toFixed(2)),
+        ...(product.revenue !== undefined
+          ? { revenue: Number(product.revenue.toFixed(2)) }
+          : {}),
       }));
 
     const lowStock = offers
       .filter(
         (offer) =>
-          offer.stockQuantity <= offer.variant.lowStockThreshold
+          offer.stockQuantity <=
+          (offer.variant.lowStockThreshold ?? 5)
       )
-      .sort((a, b) => a.stockQuantity - b.stockQuantity)
+      .sort(
+        (a, b) => a.stockQuantity - b.stockQuantity
+      )
       .slice(0, 10)
       .map((offer) => ({
         id: offer.id,
@@ -311,10 +375,22 @@ export async function GET() {
       }));
 
     return NextResponse.json({
+      sellerId: seller.id,
+      storeId,
+      reportingScope: "STORE",
+
+      permissions: {
+        canViewFinances: permissions.canViewFinances,
+        canManageOrders: permissions.canManageOrders,
+        canManageProducts: permissions.canManageProducts,
+        canManageInventory: permissions.canManageInventory,
+      },
+
       summary,
       revenueChart,
       topProducts,
       lowStock,
+
       businessName: seller.businessName,
     });
   } catch (error) {

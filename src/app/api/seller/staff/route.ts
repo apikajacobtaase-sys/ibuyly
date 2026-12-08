@@ -1,44 +1,55 @@
-import { db } from "@/lib/db";
+ import { db } from "@/lib/db";
 import { NextResponse } from "next/server";
 import { authorizeSeller } from "@/lib/seller-auth";
 import { z } from "zod";
 
-const permissionsSchema = z.object({
-  canManageProducts: z.boolean().optional().default(false),
-  canManageInventory: z.boolean().optional().default(false),
-  canManageOrders: z.boolean().optional().default(false),
-  canViewFinances: z.boolean().optional().default(false),
-  canManageReviews: z.boolean().optional().default(false),
-  canManageSettings: z.boolean().optional().default(false),
-}).strict();
+const permissionsSchema = z
+  .object({
+    canManageProducts: z.boolean().default(false),
+    canManageInventory: z.boolean().default(false),
+    canManageOrders: z.boolean().default(false),
+    canViewFinances: z.boolean().default(false),
+    canManageReviews: z.boolean().default(false),
+    canManageSettings: z.boolean().default(false),
+  })
+  .strict();
 
-const addStaffSchema = z.object({
-  email: z.string().trim().email().max(254),
-  permissions: permissionsSchema.optional().default({
-    canManageProducts: false,
-    canManageInventory: false,
-    canManageOrders: false,
-    canViewFinances: false,
-    canManageReviews: false,
-    canManageSettings: false,
-  }),
-}).strict();
+const addStaffSchema = z
+  .object({
+    email: z.string().trim().email().max(254),
+    permissions: permissionsSchema.optional().default({
+      canManageProducts: false,
+      canManageInventory: false,
+      canManageOrders: false,
+      canViewFinances: false,
+      canManageReviews: false,
+      canManageSettings: false,
+    }),
+  })
+  .strict();
 
+// ==========================================
+// GET: Fetch staff belonging to selected store
+// ==========================================
 export async function GET() {
   try {
     const access = await authorizeSeller("manage_settings");
 
-    if (!access.authorized) return access.response;
+    if (!access.authorized) {
+      return access.response;
+    }
 
     if (!access.isOwner) {
       return NextResponse.json(
-        { error: "Only the store owner can manage staff" },
+        { error: "Only the store owner can manage staff." },
         { status: 403 }
       );
     }
 
-    const memberships = await db.sellerMembership.findMany({
-      where: { sellerId: access.sellerId },
+    const memberships = await db.storeMembership.findMany({
+      where: {
+        storeId: access.storeId,
+      },
       include: {
         user: {
           select: {
@@ -49,10 +60,13 @@ export async function GET() {
           },
         },
       },
-      orderBy: { createdAt: "desc" },
+      orderBy: {
+        createdAt: "desc",
+      },
     });
 
     return NextResponse.json({
+      storeId: access.storeId,
       staff: memberships.map((membership) => ({
         id: membership.id,
         userId: membership.userId,
@@ -74,24 +88,29 @@ export async function GET() {
       })),
     });
   } catch (error) {
-    console.error("Fetch seller staff error:", error);
+    console.error("Fetch store staff error:", error);
 
     return NextResponse.json(
-      { error: "Failed to fetch staff" },
+      { error: "Failed to fetch staff." },
       { status: 500 }
     );
   }
 }
 
+// ==========================================
+// POST: Add staff to selected store
+// ==========================================
 export async function POST(req: Request) {
   try {
     const access = await authorizeSeller("manage_settings");
 
-    if (!access.authorized) return access.response;
+    if (!access.authorized) {
+      return access.response;
+    }
 
     if (!access.isOwner) {
       return NextResponse.json(
-        { error: "Only the store owner can add staff" },
+        { error: "Only the store owner can add staff." },
         { status: 403 }
       );
     }
@@ -102,7 +121,7 @@ export async function POST(req: Request) {
       body = await req.json();
     } catch {
       return NextResponse.json(
-        { error: "Invalid JSON body" },
+        { error: "Invalid JSON body." },
         { status: 400 }
       );
     }
@@ -112,7 +131,7 @@ export async function POST(req: Request) {
     if (!parsed.success) {
       return NextResponse.json(
         {
-          error: "Invalid staff details",
+          error: "Invalid staff details.",
           details: parsed.error.flatten(),
         },
         { status: 400 }
@@ -122,59 +141,83 @@ export async function POST(req: Request) {
     const email = parsed.data.email.toLowerCase();
     const permissions = parsed.data.permissions;
 
+    // Find the user and retrieve their account status.
     const targetUser = await db.user.findUnique({
-      where: { email },
+      where: {
+        email,
+      },
       select: {
         id: true,
         email: true,
-        firstName: true,
-        lastName: true,
+        isActive: true,
+        accountStatus: true,
       },
     });
 
     if (!targetUser) {
       return NextResponse.json(
-        { error: "User with this email does not exist" },
+        { error: "User with this email does not exist." },
         { status: 404 }
       );
     }
 
+    // Reject inactive or suspended accounts.
+    if (
+      !targetUser.isActive ||
+      targetUser.accountStatus !== "ACTIVE"
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "This user account is inactive and cannot be added as staff.",
+        },
+        { status: 403 }
+      );
+    }
+
+    // Prevent owners from adding themselves as staff.
     if (targetUser.id === access.userId) {
       return NextResponse.json(
-        { error: "You cannot add yourself as staff" },
+        { error: "You cannot add yourself as staff." },
         { status: 400 }
       );
     }
 
-    const existing = await db.sellerMembership.findUnique({
+    // Membership is unique per user and store.
+    const existing = await db.storeMembership.findUnique({
       where: {
-        userId_sellerId: {
+        userId_storeId: {
           userId: targetUser.id,
-          sellerId: access.sellerId,
+          storeId: access.storeId,
         },
       },
-      select: { id: true },
+      select: {
+        id: true,
+      },
     });
 
     if (existing) {
       return NextResponse.json(
-        { error: "User is already a member of this store" },
+        { error: "User is already a member of this store." },
         { status: 409 }
       );
     }
 
+    // Create membership and audit log atomically.
     const membership = await db.$transaction(async (tx) => {
-      const created = await tx.sellerMembership.create({
+      const created = await tx.storeMembership.create({
         data: {
           userId: targetUser.id,
-          sellerId: access.sellerId,
+          storeId: access.storeId,
           role: "STAFF",
+
           canManageProducts: permissions.canManageProducts,
           canManageInventory: permissions.canManageInventory,
           canManageOrders: permissions.canManageOrders,
           canViewFinances: permissions.canViewFinances,
           canManageReviews: permissions.canManageReviews,
           canManageSettings: permissions.canManageSettings,
+
           isActive: true,
           invitedBy: access.userId,
         },
@@ -183,12 +226,13 @@ export async function POST(req: Request) {
       await tx.auditLog.create({
         data: {
           userId: access.userId,
-          action: "SELLER_STAFF_ADDED",
-          resourceType: "SellerMembership",
+          action: "STORE_STAFF_ADDED",
+          resourceType: "StoreMembership",
           resourceId: created.id,
           metadata: {
             targetEmail: email,
             sellerId: access.sellerId,
+            storeId: access.storeId,
             permissions,
           },
         },
@@ -203,9 +247,16 @@ export async function POST(req: Request) {
         membership: {
           id: membership.id,
           userId: membership.userId,
-          sellerId: membership.sellerId,
+          storeId: membership.storeId,
           role: membership.role,
-          permissions,
+          permissions: {
+            canManageProducts: membership.canManageProducts,
+            canManageInventory: membership.canManageInventory,
+            canManageOrders: membership.canManageOrders,
+            canViewFinances: membership.canViewFinances,
+            canManageReviews: membership.canManageReviews,
+            canManageSettings: membership.canManageSettings,
+          },
           isActive: membership.isActive,
           createdAt: membership.createdAt,
         },
@@ -213,10 +264,10 @@ export async function POST(req: Request) {
       { status: 201 }
     );
   } catch (error) {
-    console.error("Add seller staff error:", error);
+    console.error("Manage store staff error:", error);
 
     return NextResponse.json(
-      { error: "Failed to add staff member" },
+      { error: "Failed to manage staff." },
       { status: 500 }
     );
   }

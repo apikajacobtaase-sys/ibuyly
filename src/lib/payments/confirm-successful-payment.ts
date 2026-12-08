@@ -9,6 +9,7 @@ type ConfirmPaymentInput = {
 
 type SellerItem = {
   id: string;
+  storeId: string | null;
   grossCents: number;
   discountCents: number;
   netCents: number;
@@ -21,6 +22,13 @@ type SellerTotal = {
   grossCents: number;
   discountCents: number;
   netCents: number;
+};
+
+type LegacyReconciliationItem = {
+  itemId: string;
+  sellerId: string;
+  grossCents: number;
+  discountCents: number;
 };
 
 function toCents(value: Prisma.Decimal): number {
@@ -115,6 +123,22 @@ export async function confirmSuccessfulPayment({
             offer: {
               include: {
                 seller: true,
+                store: {
+                  select: {
+                    id: true,
+                    sellerId: true,
+                  },
+                },
+              },
+            },
+            variant: {
+              include: {
+                product: {
+                  select: {
+                    id: true,
+                    sellerId: true,
+                  },
+                },
               },
             },
           },
@@ -151,18 +175,40 @@ export async function confirmSuccessfulPayment({
     }
 
     const sellerTotals = new Map<string, SellerTotal>();
+
+    const legacyReconciliationItems: LegacyReconciliationItem[] = [];
+
     let totalDiscountCents = 0;
+    let merchandiseNetCents = 0;
 
     for (const item of order.items) {
-      if (
-        !item.sellerId ||
-        !item.offerId ||
-        !item.offer ||
-        item.offer.id !== item.offerId ||
-        item.offer.sellerId !== item.sellerId ||
-        item.offer.seller.id !== item.sellerId ||
-        item.offer.variantId !== item.variantId
-      ) {
+      const isLegacyItem =
+        item.offerId === null &&
+        item.storeId === null &&
+        Boolean(item.sellerId) &&
+        item.variant.product.sellerId === item.sellerId;
+
+      const isCurrentItem =
+        Boolean(item.sellerId) &&
+        Boolean(item.offerId) &&
+        Boolean(item.offer) &&
+        item.offer?.id === item.offerId &&
+        item.offer?.sellerId === item.sellerId &&
+        item.offer?.seller.id === item.sellerId &&
+        item.offer?.variantId === item.variantId &&
+        Boolean(item.offer?.store) &&
+        item.offer?.store.sellerId === item.sellerId &&
+        (
+         item.storeId === item.offer?.store.id
+        );
+
+      if (!isLegacyItem && !isCurrentItem) {
+        throw new Error(
+          `Seller ownership validation failed for item ${item.id}.`
+        );
+      }
+
+      if (!item.sellerId) {
         throw new Error(
           `Seller ownership validation failed for item ${item.id}.`
         );
@@ -189,8 +235,10 @@ export async function confirmSuccessfulPayment({
 
       if (
         discountCents > 0 &&
-        (!order.discountCode ||
-          order.discountCode.sellerId !== item.sellerId)
+        (
+          !order.discountCode ||
+          order.discountCode.sellerId !== item.sellerId
+        )
       ) {
         throw new Error(
           `Discount ownership validation failed for item ${item.id}.`
@@ -204,6 +252,32 @@ export async function confirmSuccessfulPayment({
       }
 
       const netCents = grossCents - discountCents;
+
+      merchandiseNetCents += netCents;
+
+      if (!Number.isSafeInteger(merchandiseNetCents)) {
+        throw new Error("Invalid aggregated merchandise amount.");
+      }
+
+      // Legacy items are confirmed but excluded from commission
+      // and seller financial records until historical reconciliation.
+      if (isLegacyItem) {
+        legacyReconciliationItems.push({
+          itemId: item.id,
+          sellerId: item.sellerId,
+          grossCents,
+          discountCents,
+        });
+
+        continue;
+      }
+
+      if (!item.offer) {
+        throw new Error(
+          `Seller offer missing for item ${item.id}.`
+        );
+      }
+
       const commissionRate =
         item.offer.seller.commissionRate.toNumber();
 
@@ -241,6 +315,10 @@ export async function confirmSuccessfulPayment({
 
       seller.items.push({
         id: item.id,
+
+        // The exact Store comes from the validated SellerOffer.
+        storeId: item.offer.store.id,
+
         grossCents,
         discountCents,
         netCents,
@@ -261,12 +339,7 @@ export async function confirmSuccessfulPayment({
       );
     }
 
-    // Validate the total payment amount.
-    const merchandiseNetCents = [...sellerTotals.values()].reduce(
-      (sum, seller) => sum + seller.netCents,
-      0
-    );
-
+    // Reconcile all items, including legacy items.
     const expectedTotalCents =
       merchandiseNetCents + toCents(order.deliveryFee);
 
@@ -279,7 +352,7 @@ export async function confirmSuccessfulPayment({
       );
     }
 
-    // Calculate commission on discounted merchandise.
+    // Calculate commissions only for current Store-attributed items.
     for (const [sellerId, seller] of sellerTotals) {
       const commissionCents = Math.round(
         (seller.netCents * seller.commissionRate) / 100
@@ -319,6 +392,39 @@ export async function confirmSuccessfulPayment({
       }
     }
 
+    // Build payment metadata, including legacy reconciliation details.
+    const paymentMetadata: Prisma.InputJsonObject = {
+      paystackResponse,
+      verifiedAt: new Date().toISOString(),
+      verifiedVia,
+
+      ...(legacyReconciliationItems.length > 0
+        ? {
+            legacyReconciliation: {
+              status: "PENDING_RECONCILIATION",
+              reason: "HISTORICAL_COMMISSION_RATE_MISSING",
+              itemCount: legacyReconciliationItems.length,
+              totalGrossAmount:
+                legacyReconciliationItems.reduce(
+                  (sum, item) => sum + item.grossCents,
+                  0
+                ) / 100,
+              totalDiscountAmount:
+                legacyReconciliationItems.reduce(
+                  (sum, item) => sum + item.discountCents,
+                  0
+                ) / 100,
+              items: legacyReconciliationItems.map((item) => ({
+                itemId: item.itemId,
+                sellerId: item.sellerId,
+                grossAmount: item.grossCents / 100,
+                discountAmount: item.discountCents / 100,
+              })),
+            },
+          }
+        : {}),
+    };
+
     // Atomically claim the payment.
     const claim = await tx.payment.updateMany({
       where: {
@@ -328,11 +434,7 @@ export async function confirmSuccessfulPayment({
       data: {
         status: "SUCCESSFUL",
         providerTransactionId: reference,
-        metadata: {
-          paystackResponse,
-          verifiedAt: new Date().toISOString(),
-          verifiedVia,
-        },
+        metadata: paymentMetadata,
       },
     });
 
@@ -361,7 +463,6 @@ export async function confirmSuccessfulPayment({
     }
 
     // Convert flash-deal reservations into completed sales.
-    // This runs in the same transaction as payment confirmation.
     for (const item of order.items) {
       if (!item.flashDealId) continue;
 
@@ -389,7 +490,7 @@ export async function confirmSuccessfulPayment({
       }
     }
 
-    // Persist item-level commission snapshots.
+    // Persist item-level commission amounts for current items only.
     for (const seller of sellerTotals.values()) {
       for (const item of seller.items) {
         await tx.orderItem.update({
@@ -403,52 +504,84 @@ export async function confirmSuccessfulPayment({
       }
     }
 
-    // Create seller financial records.
+    // Create Store-attributed financial records for current items only.
     for (const [sellerId, seller] of sellerTotals) {
       const orderLabel = `Order #${order.id
         .slice(-8)
         .toUpperCase()}`;
 
-      await tx.sellerFinancialRecord.create({
-        data: {
-          sellerId,
-          orderId: order.id,
-          type: "SALE",
-          amount: seller.grossCents / 100,
-          currency: order.payment.currency,
-          description: `${orderLabel} - Gross sale`,
-        },
-      });
+      const storeGroups = new Map<string, SellerItem[]>();
 
-      if (seller.discountCents > 0) {
-        await tx.sellerFinancialRecord.create({
-          data: {
-            sellerId,
-            orderId: order.id,
-            type: "DISCOUNT",
-            amount: -seller.discountCents / 100,
-            currency: order.payment.currency,
-            description: `${orderLabel} - Seller-funded discount`,
-          },
-        });
+      for (const item of seller.items) {
+        const storeId = item.storeId;
+
+        if (!storeId) {
+          throw new Error(
+            `Store attribution missing for current order item ${item.id}.`
+          );
+        }
+
+        const group = storeGroups.get(storeId) ?? [];
+
+        group.push(item);
+        storeGroups.set(storeId, group);
       }
 
-      const commissionCents = seller.items.reduce(
-        (sum, item) => sum + item.commissionCents,
-        0
-      );
+      for (const [storeId, items] of storeGroups) {
+        const grossCents = items.reduce(
+          (sum, item) => sum + item.grossCents,
+          0
+        );
 
-      if (commissionCents > 0) {
+        const discountCents = items.reduce(
+          (sum, item) => sum + item.discountCents,
+          0
+        );
+
+        const commissionCents = items.reduce(
+          (sum, item) => sum + item.commissionCents,
+          0
+        );
+
         await tx.sellerFinancialRecord.create({
           data: {
             sellerId,
+            storeId,
             orderId: order.id,
-            type: "FEE",
-            amount: -commissionCents / 100,
+            type: "SALE",
+            amount: grossCents / 100,
             currency: order.payment.currency,
-            description: `Platform commission (${seller.commissionRate}%)`,
+            description: `${orderLabel} - Gross sale`,
           },
         });
+
+        if (discountCents > 0) {
+          await tx.sellerFinancialRecord.create({
+            data: {
+              sellerId,
+              storeId,
+              orderId: order.id,
+              type: "DISCOUNT",
+              amount: -discountCents / 100,
+              currency: order.payment.currency,
+              description: `${orderLabel} - Seller-funded discount`,
+            },
+          });
+        }
+
+        if (commissionCents > 0) {
+          await tx.sellerFinancialRecord.create({
+            data: {
+              sellerId,
+              storeId,
+              orderId: order.id,
+              type: "FEE",
+              amount: -commissionCents / 100,
+              currency: order.payment.currency,
+              description: `Platform commission (${seller.commissionRate}%)`,
+            },
+          });
+        }
       }
     }
 

@@ -63,25 +63,16 @@ function assertLedgerEntry(
 ) {
   const matching = records.filter((record) => record.type === type);
 
-  if (expectedCents === 0) {
-    if (matching.length !== 0) {
-      throw new Error(
-        `Unexpected ${type} ledger entry. Reconciliation required.`
-      );
-    }
-
-    return;
-  }
-
-  if (matching.length !== 1) {
-    throw new Error(
-      `Missing or duplicate ${type} ledger entry. Reconciliation required.`
-    );
-  }
+  const actualCents = matching.reduce(
+    (sum, record) => sum + cents(record.amount),
+    0
+  );
 
   if (
-    cents(matching[0].amount) !== expectedCents ||
-    matching[0].currency.toUpperCase() !== currency
+    actualCents !== expectedCents ||
+    matching.some(
+      (record) => record.currency.toUpperCase() !== currency
+    )
   ) {
     throw new Error(
       `${type} ledger does not match the original order. Reconciliation required.`

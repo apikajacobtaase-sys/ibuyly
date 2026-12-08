@@ -1,6 +1,10 @@
-import { db } from "@/lib/db";
+ import { db } from "@/lib/db";
 import { NextResponse } from "next/server";
-import { calculateSellerBalance } from "@/lib/finance/accounting";
+import {
+  calculateSellerBalance,
+  type FinancialRecordType,
+  type PayoutStatus,
+} from "@/lib/finance/accounting";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { authorizeSeller } from "@/lib/seller-auth";
@@ -9,136 +13,218 @@ export const dynamic = "force-dynamic";
 
 type FinanceDb = Prisma.TransactionClient | typeof db;
 
-const PayoutRequestSchema = z.object({
-  amount: z.number()
-    .finite()
-    .positive()
-    .max(100000000)
-    .refine(
-      (value) => Number.isInteger(value * 100),
-      "Amount must have at most two decimal places"
-    ),
+const PayoutRequestSchema = z
+  .object({
+    amount: z
+      .number()
+      .finite()
+      .positive()
+      .max(100000000)
+      .refine(
+        (value) => Number.isInteger(value * 100),
+        "Amount must have at most two decimal places"
+      ),
 
-  paymentMethod: z.enum(["BANK_TRANSFER", "MOBILE_MONEY"]),
+    paymentMethod: z.enum(["BANK_TRANSFER", "MOBILE_MONEY"]),
 
-  paymentDetails: z.object({
-    accountName: z.string().trim().min(2).max(100),
-    accountNumber: z.string().trim().min(5).max(40),
-    bankName: z.string().trim().min(2).max(100).optional(),
-    network: z.string().trim().min(2).max(50).optional(),
-  }).strict(),
-}).strict().superRefine((data, ctx) => {
-  if (
-    data.paymentMethod === "BANK_TRANSFER" &&
-    !data.paymentDetails.bankName
-  ) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ["paymentDetails", "bankName"],
-      message: "Bank name is required for bank transfers",
-    });
-  }
+    paymentDetails: z
+      .object({
+        accountName: z.string().trim().min(2).max(100),
+        accountNumber: z.string().trim().min(5).max(40),
+        bankName: z.string().trim().min(2).max(100).optional(),
+        network: z.string().trim().min(2).max(50).optional(),
+      })
+      .strict(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (
+      data.paymentMethod === "BANK_TRANSFER" &&
+      !data.paymentDetails.bankName
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["paymentDetails", "bankName"],
+        message: "Bank name is required for bank transfers",
+      });
+    }
 
-  if (
-    data.paymentMethod === "MOBILE_MONEY" &&
-    !data.paymentDetails.network
-  ) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ["paymentDetails", "network"],
-      message: "Mobile money network is required",
-    });
-  }
-});
+    if (
+      data.paymentMethod === "MOBILE_MONEY" &&
+      !data.paymentDetails.network
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["paymentDetails", "network"],
+        message: "Mobile money network is required",
+      });
+    }
+  });
 
+function amountOf(value: Prisma.Decimal | number | string): number {
+  return Number(value);
+}
+
+function isFinancialRecordType(
+  value: string
+): value is FinancialRecordType {
+  return [
+    "SALE",
+    "FEE",
+    "DISCOUNT",
+    "REFUND",
+    "FEE_REVERSAL",
+    "DISCOUNT_REVERSAL",
+    "ADJUSTMENT",
+    "PAYOUT",
+  ].includes(value);
+}
+
+function isPayoutStatus(value: string): value is PayoutStatus {
+  return [
+    "PENDING",
+    "APPROVED",
+    "PROCESSING",
+    "PAID",
+    "REJECTED",
+    "FAILED",
+  ].includes(value);
+}
+
+// ==========================================
+// FINANCE DATA
+// ==========================================
 async function getSellerFinanceData(
   sellerId: string,
-  client: FinanceDb = db
+  client: FinanceDb = db,
+  storeId?: string
 ) {
   const [records, payouts] = await Promise.all([
     client.sellerFinancialRecord.findMany({
-      where: { sellerId },
-      orderBy: { createdAt: "desc" },
+      where: {
+        sellerId,
+        ...(storeId ? { storeId } : {}),
+      },
+      orderBy: {
+        createdAt: "desc",
+      },
     }),
 
-    client.payout.findMany({
-      where: { sellerId },
-      orderBy: { createdAt: "desc" },
-    }),
+    storeId
+      ? Promise.resolve([])
+      : client.payout.findMany({
+          where: {
+            sellerId,
+          },
+          orderBy: {
+            createdAt: "desc",
+          },
+        }),
   ]);
 
-  const amountOf = (value: { toNumber(): number } | number) =>
-    typeof value === "number" ? value : value.toNumber();
+  const balanceRecords = records.map((record) => {
+    if (!isFinancialRecordType(record.type)) {
+      throw new Error(
+        `Unsupported financial record type: ${record.type}`
+      );
+    }
 
-  const grossSales = records
-    .filter((record) => record.type === "SALE")
-    .reduce((sum, record) => sum + amountOf(record.amount), 0);
-
-  const marketplaceFees = Math.abs(
-    records
-      .filter((record) => record.type === "FEE")
-      .reduce((sum, record) => sum + amountOf(record.amount), 0)
-  );
-
-  const balance = calculateSellerBalance(
-    records.map((record) => ({
-      id: record.id,
-      type: record.type as
-        | "SALE"
-        | "FEE"
-        | "DISCOUNT"
-        | "REFUND"
-        | "FEE_REVERSAL"
-        | "DISCOUNT_REVERSAL"
-        | "ADJUSTMENT"
-        | "PAYOUT",
-      amount: amountOf(record.amount),
-    })),
-
-    payouts.map((payout) => ({
-      id: payout.id,
-      amount: amountOf(payout.amount),
-      status: payout.status as
-        | "PENDING"
-        | "APPROVED"
-        | "PROCESSING"
-        | "PAID"
-        | "REJECTED"
-        | "FAILED",
-    }))
-  );
-
-  return {
-    grossSales: Number(grossSales.toFixed(2)),
-    marketplaceFees: Number(marketplaceFees.toFixed(2)),
-    netBalance: Number(balance.earnedBalance.toFixed(2)),
-    totalPaidOut: Number(balance.paidOut.toFixed(2)),
-    availableBalance: Number(balance.availableBalance.toFixed(2)),
-    currency: "GHS",
-
-    records: records.slice(0, 100).map((record) => ({
+    return {
       id: record.id,
       type: record.type,
       amount: amountOf(record.amount),
-      description: record.description || record.type,
+    };
+  });
+
+  const balancePayouts = payouts.map((payout) => {
+    if (!isPayoutStatus(payout.status)) {
+      throw new Error(
+        `Unsupported payout status: ${payout.status}`
+      );
+    }
+
+    return {
+      id: payout.id,
+      amount: amountOf(payout.amount),
+      status: payout.status,
+    };
+  });
+
+  const balance = calculateSellerBalance(
+    balanceRecords,
+    balancePayouts
+  );
+
+  const grossSales = records
+    .filter((record) => record.type === "SALE")
+    .reduce(
+      (total, record) => total + amountOf(record.amount),
+      0
+    );
+
+  const marketplaceFees = records
+    .filter((record) => record.type === "FEE")
+    .reduce(
+      (total, record) =>
+        total + Math.abs(amountOf(record.amount)),
+      0
+    );
+
+  return {
+    sellerId,
+    storeId: storeId ?? null,
+
+    grossSales: Number(grossSales.toFixed(2)),
+    marketplaceFees: Number(marketplaceFees.toFixed(2)),
+
+    netBalance: Number(balance.earnedBalance.toFixed(2)),
+
+    // Payouts belong to the consolidated seller account.
+    totalPaidOut: storeId
+      ? null
+      : Number(balance.paidOut.toFixed(2)),
+
+    availableBalance: storeId
+      ? null
+      : Number(balance.availableBalance.toFixed(2)),
+
+    payoutScope: "SELLER_ACCOUNT",
+
+    currency: "GHS",
+
+    records: records.map((record) => ({
+      id: record.id,
+      sellerId: record.sellerId,
+      storeId: record.storeId,
+      orderId: record.orderId,
+      type: record.type,
+      amount: amountOf(record.amount),
+      description: record.description,
       createdAt: record.createdAt.toISOString(),
     })),
 
-    pendingPayouts: payouts
-      .filter((payout) =>
-        ["PENDING", "APPROVED", "PROCESSING"].includes(payout.status)
-      )
-      .map((payout) => ({
-        id: payout.id,
-        amount: amountOf(payout.amount),
-        paymentMethod: payout.paymentMethod || "UNKNOWN",
-        status: payout.status,
-        createdAt: payout.createdAt.toISOString(),
-      })),
+    pendingPayouts: storeId
+      ? []
+      : payouts
+          .filter((payout) =>
+            ["PENDING", "APPROVED", "PROCESSING"].includes(
+              payout.status
+            )
+          )
+          .map((payout) => ({
+            id: payout.id,
+            amount: amountOf(payout.amount),
+            paymentMethod: payout.paymentMethod || "UNKNOWN",
+            status: payout.status,
+            createdAt: payout.createdAt.toISOString(),
+          })),
   };
 }
 
-export async function GET() {
+// ==========================================
+// GET: Seller financial records
+// ==========================================
+export async function GET(req: Request) {
   try {
     const access = await authorizeSeller("view_finances");
 
@@ -146,7 +232,34 @@ export async function GET() {
       return access.response;
     }
 
-    const finances = await getSellerFinanceData(access.sellerId);
+    const { searchParams } = new URL(req.url);
+
+    const requestedStoreId =
+      searchParams.get("storeId")?.trim() || undefined;
+
+    // Never allow a user to request another store's finances
+    // by manipulating the storeId query parameter.
+    if (
+      requestedStoreId &&
+      requestedStoreId !== access.storeId
+    ) {
+      return NextResponse.json(
+        { error: "You do not have access to this store's finances" },
+        { status: 403 }
+      );
+    }
+
+    // Owners can view consolidated seller-account finances.
+    // Staff members are always restricted to their selected store.
+    const storeId = access.isOwner
+      ? requestedStoreId
+      : access.storeId;
+
+    const finances = await getSellerFinanceData(
+      access.sellerId,
+      db,
+      storeId
+    );
 
     return NextResponse.json(finances);
   } catch (error) {
@@ -159,6 +272,9 @@ export async function GET() {
   }
 }
 
+// ==========================================
+// POST: Request seller-account payout
+// ==========================================
 export async function POST(req: Request) {
   try {
     const access = await authorizeSeller("view_finances");
@@ -197,9 +313,15 @@ export async function POST(req: Request) {
       );
     }
 
-    const { amount, paymentMethod, paymentDetails } = parsed.data;
+    const {
+      amount,
+      paymentMethod,
+      paymentDetails,
+    } = parsed.data;
 
     const result = await db.$transaction(async (tx) => {
+      // Lock the seller profile to prevent concurrent payout
+      // requests from spending the same available balance.
       const sellers = await tx.$queryRaw<Array<{ id: string }>>`
         SELECT id
         FROM seller_profiles
@@ -217,9 +339,16 @@ export async function POST(req: Request) {
         } as const;
       }
 
-      const finances = await getSellerFinanceData(access.sellerId, tx);
+      // Payout requests use the consolidated seller account.
+      const finances = await getSellerFinanceData(
+        access.sellerId,
+        tx
+      );
 
-      if (amount > finances.availableBalance + 0.000001) {
+      if (
+        amount >
+        (finances.availableBalance ?? 0) + 0.000001
+      ) {
         return {
           error: "Insufficient available balance",
           availableBalance: finances.availableBalance,

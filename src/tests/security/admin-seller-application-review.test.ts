@@ -1,19 +1,20 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   getServerSession: vi.fn(),
   userFindUnique: vi.fn(),
- notificationCreate: vi.fn(),
+  notificationCreate: vi.fn(),
   applicationFindUnique: vi.fn(),
   applicationUpdateMany: vi.fn(),
   applicationUpdate: vi.fn(),
   sellerProfileFindUnique: vi.fn(),
   sellerProfileCreate: vi.fn(),
   sellerProfileUpdate: vi.fn(),
-  membershipUpsert: vi.fn(),
   transaction: vi.fn(),
   logAudit: vi.fn(),
   sendSellerApplicationEmail: vi.fn(),
+  storeFindFirst: vi.fn(),
+  storeCreate: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({
@@ -28,18 +29,14 @@ vi.mock("@/lib/db", () => ({
   db: {
     user: {
       findUnique: mocks.userFindUnique,
-      notification: {
-  create: mocks.notificationCreate,
-},
-
     },
     sellerApplication: {
       findMany: vi.fn(),
     },
     $transaction: mocks.transaction,
     notification: {
-  create: mocks.notificationCreate,
-},
+      create: mocks.notificationCreate,
+    },
   },
 }));
 
@@ -78,15 +75,18 @@ const tx = {
     create: mocks.sellerProfileCreate,
     update: mocks.sellerProfileUpdate,
   },
-  sellerMembership: {
-    upsert: mocks.membershipUpsert,
+  store: {
+    findFirst: mocks.storeFindFirst,
+    create: mocks.storeCreate,
   },
 };
 
 function makeRequest(body: unknown) {
   return new Request("http://localhost:3000/api/admin/applications", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+    },
     body: JSON.stringify(body),
   });
 }
@@ -100,29 +100,43 @@ function setAdmin(role: "ADMIN" | "SUPER_ADMIN") {
     },
   });
 
- mocks.userFindUnique.mockResolvedValue({
-  id: "admin-1",
-  email: "admin@example.com",
-  role,
-  isActive: true,
-  accountStatus: "ACTIVE",
-});
+  mocks.userFindUnique.mockResolvedValue({
+    id: "admin-1",
+    email: "admin@example.com",
+    role,
+    isActive: true,
+    accountStatus: "ACTIVE",
+  });
 }
 
 describe("Admin seller application review security", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+
     setAdmin("SUPER_ADMIN");
+
     mocks.notificationCreate.mockResolvedValue({});
     mocks.applicationFindUnique.mockResolvedValue(application);
     mocks.applicationUpdateMany.mockResolvedValue({ count: 1 });
     mocks.applicationUpdate.mockResolvedValue({});
+
     mocks.sellerProfileFindUnique.mockResolvedValue(null);
+
     mocks.sellerProfileCreate.mockResolvedValue({
       id: "seller-profile-1",
     });
+
     mocks.sellerProfileUpdate.mockResolvedValue({});
-    mocks.membershipUpsert.mockResolvedValue({});
+
+    mocks.storeFindFirst.mockResolvedValue(null);
+
+    mocks.storeCreate.mockResolvedValue({
+      id: "store-1",
+      sellerId: "seller-profile-1",
+      name: "Jacob Electronics",
+      slug: "jacob-electronics-seller-profile-1",
+    });
+
     mocks.logAudit.mockResolvedValue(undefined);
 
     mocks.sendSellerApplicationEmail.mockResolvedValue({
@@ -140,18 +154,18 @@ describe("Admin seller application review security", () => {
     mocks.getServerSession.mockResolvedValue(null);
 
     const response = await POST(
-     makeRequest({
-  applicationId: "application-1",
-  action: "NEEDS_INFO",
-  notes: "Please provide your business registration documents.",
-  questions: [
-    {
-      id: "business-registration",
-      question: "Please provide your business registration details.",
-      type: "LONG_ANSWER",
-    },
-  ],
-})
+      makeRequest({
+        applicationId: "application-1",
+        action: "NEEDS_INFO",
+        notes: "Please provide your business registration documents.",
+        questions: [
+          {
+            id: "business-registration",
+            question: "Please provide your business registration details.",
+            type: "LONG_ANSWER",
+          },
+        ],
+      })
     );
 
     expect(response.status).toBe(401);
@@ -164,6 +178,7 @@ describe("Admin seller application review security", () => {
       email: "admin@example.com",
       role: "SUPER_ADMIN",
       isActive: false,
+      accountStatus: "ACTIVE",
     });
 
     const response = await POST(
@@ -183,6 +198,7 @@ describe("Admin seller application review security", () => {
       email: "user@example.com",
       role: "CUSTOMER",
       isActive: true,
+      accountStatus: "ACTIVE",
     });
 
     const response = await POST(
@@ -195,64 +211,52 @@ describe("Admin seller application review security", () => {
     expect(response.status).toBe(403);
     expect(mocks.transaction).not.toHaveBeenCalled();
   });
-it("allows ADMIN to request additional information", async () => {
-  setAdmin("ADMIN");
 
-  const response = await POST(
-    makeRequest({
-      applicationId: "application-1",
-      action: "NEEDS_INFO",
-      notes: "Please provide your business registration documents.",
-      questions: [
-        {
-          id: "business-registration",
-          question: "Please provide your business registration details.",
-          type: "LONG_ANSWER",
-        },
-      ],
-    })
-  );
+  it("allows ADMIN to request additional information", async () => {
+    setAdmin("ADMIN");
 
-  const data = await response.json();
+    const response = await POST(
+      makeRequest({
+        applicationId: "application-1",
+        action: "NEEDS_INFO",
+        notes: "Please provide your business registration documents.",
+        questions: [
+          {
+            id: "business-registration",
+            question: "Please provide your business registration details.",
+            type: "LONG_ANSWER",
+          },
+        ],
+      })
+    );
 
-  expect(response.status).toBe(200);
-  expect(data.success).toBe(true);
+    const data = await response.json();
 
-  expect(mocks.applicationUpdateMany).toHaveBeenCalledWith(
-    expect.objectContaining({
-      where: expect.objectContaining({
-        id: "application-1",
-        status: {
-          in: ["PENDING", "UNDER_REVIEW", "NEEDS_INFO"],
-        },
-      }),
-      data: expect.objectContaining({
-        status: "NEEDS_INFO",
-        reviewedBy: "admin-1",
-      }),
-    })
-  );
+    expect(response.status).toBe(200);
+    expect(data.success).toBe(true);
 
-  expect(mocks.logAudit).toHaveBeenCalledWith(
-    expect.objectContaining({
-      userId: "admin-1",
-      action: "SELLER_APPLICATION_INFO_REQUESTED",
-    })
-  );
-});
+    expect(mocks.applicationUpdateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: "application-1",
+          status: {
+            in: ["PENDING", "UNDER_REVIEW", "NEEDS_INFO"],
+          },
+        }),
+        data: expect.objectContaining({
+          status: "NEEDS_INFO",
+          reviewedBy: "admin-1",
+        }),
+      })
+    );
 
-   makeRequest({
-  applicationId: "application-1",
-  action: "NEEDS_INFO",
-  notes: "Please provide your business registration documents.",
-  questions: [
-    {
-      id: "business-registration",
-      question: "Please provide your business registration details.",
-      type: "LONG_ANSWER",
-    },
-  ],
-})
+    expect(mocks.logAudit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: "admin-1",
+        action: "SELLER_APPLICATION_INFO_REQUESTED",
+      })
+    );
+  });
 
   it("prevents ADMIN from approving applications", async () => {
     setAdmin("ADMIN");
@@ -318,30 +322,22 @@ it("allows ADMIN to request additional information", async () => {
       }),
     });
 
-    expect(mocks.membershipUpsert).toHaveBeenCalledWith({
-      where: {
-        userId_sellerId: {
-          userId: "seller-user-1",
-          sellerId: "seller-profile-1",
-        },
-      },
-      update: expect.objectContaining({
-        role: "OWNER",
-        canManageProducts: true,
-        canManageSettings: true,
-        isActive: true,
-      }),
-      create: expect.objectContaining({
-        userId: "seller-user-1",
+    expect(mocks.storeFindFirst).toHaveBeenCalled();
+
+    expect(mocks.storeCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
         sellerId: "seller-profile-1",
-        role: "OWNER",
-        isActive: true,
+        name: "Jacob Electronics",
       }),
     });
 
     expect(mocks.applicationUpdate).toHaveBeenCalledWith({
-      where: { id: "application-1" },
-      data: { sellerProfileId: "seller-profile-1" },
+      where: {
+        id: "application-1",
+      },
+      data: {
+        sellerProfileId: "seller-profile-1",
+      },
     });
 
     expect(mocks.logAudit).toHaveBeenCalledWith(
@@ -350,6 +346,25 @@ it("allows ADMIN to request additional information", async () => {
         action: "SELLER_APPLICATION_APPROVED",
       })
     );
+  });
+
+  it("does not create a duplicate store when the seller already has one", async () => {
+    mocks.storeFindFirst.mockResolvedValue({
+      id: "existing-store-1",
+      sellerId: "seller-profile-1",
+      name: "Jacob Electronics",
+    });
+
+    const response = await POST(
+      makeRequest({
+        applicationId: "application-1",
+        action: "APPROVE",
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.storeFindFirst).toHaveBeenCalled();
+    expect(mocks.storeCreate).not.toHaveBeenCalled();
   });
 
   it("allows SUPER_ADMIN to reject applications", async () => {
@@ -395,6 +410,7 @@ it("allows ADMIN to request additional information", async () => {
     expect(response.status).toBe(409);
     expect(mocks.applicationUpdateMany).not.toHaveBeenCalled();
     expect(mocks.sellerProfileCreate).not.toHaveBeenCalled();
+    expect(mocks.storeCreate).not.toHaveBeenCalled();
   });
 
   it("rejects malformed review data", async () => {
@@ -419,7 +435,9 @@ it("allows ADMIN to request additional information", async () => {
 
     expect(mocks.transaction).toHaveBeenCalledWith(
       expect.any(Function),
-      { isolationLevel: "Serializable" }
+      {
+        isolationLevel: "Serializable",
+      }
     );
   });
 });

@@ -4,6 +4,7 @@ import { NextResponse } from "next/server";
 import { confirmSuccessfulPayment } from "@/lib/payments/confirm-successful-payment";
 import crypto from "crypto";
 import { finalizeRefundOperation } from "@/lib/refunds/finalize-refund-operation";
+import { handleFailedPayment } from "@/lib/payments/handle-failed-payment";
 
 export const runtime = "nodejs";
 
@@ -256,111 +257,26 @@ async function handleChargeFailed(data: PaystackEventData) {
     );
   }
 
-  await db.$transaction(async (tx) => {
-    const claim = await tx.payment.updateMany({
-      where: {
-        orderId: order.id,
-        status: "PENDING",
-      },
-      data: {
-        status: "FAILED",
-        metadata: {
-          paystackResponse: JSON.parse(
-            JSON.stringify(transaction)
-          ) as Prisma.InputJsonValue,
-          failedAt: new Date().toISOString(),
-          failureReason:
-            typeof transaction.gateway_response === "string"
-              ? transaction.gateway_response
-              : typeof data.gateway_response === "string"
-                ? data.gateway_response
-                : "Payment failed",
-          verifiedVia: "webhook-and-api",
-        },
-      },
-    });
-
-    if (claim.count === 0) return;
-
-    const orderUpdate = await tx.order.updateMany({
-      where: {
-        id: order.id,
-        status: "PENDING",
-      },
-      data: {
-        status: "CANCELLED",
-      },
-    });
-
-    if (orderUpdate.count !== 1) {
-      throw new Error(
-        `Order ${order.id} could not be cancelled after payment failure.`
-      );
-    }
-
-    for (const item of order.items) {
-      if (!item.offerId) {
-        throw new Error(
-          `Order item ${item.id} has no offerId; inventory restoration needs reconciliation.`
-        );
-      }
-
-      const restored = await tx.sellerOffer.updateMany({
-        where: {
-          id: item.offerId,
-          sellerId: item.sellerId ?? undefined,
-        },
-        data: {
-          stockQuantity: {
-            increment: item.quantity,
-          },
-        },
-      });
-
-      if (restored.count !== 1) {
-        throw new Error(
-          `Could not restore seller-offer inventory for order item ${item.id}.`
-        );
-      }
-
-      // Release flash-deal reservation exactly once.
-      if (item.flashDealId) {
-        const released = await tx.flashDeal.updateMany({
-          where: {
-            id: item.flashDealId,
-            reservedQuantity: {
-              gte: item.quantity,
-            },
-          },
-          data: {
-            reservedQuantity: {
-              decrement: item.quantity,
-            },
-          },
-        });
-
-        if (released.count !== 1) {
-          throw new Error(
-            `Could not release flash-deal reservation for order item ${item.id}.`
-          );
-        }
-      }
-    }
-
-    // Release discount usage reservation.
-    if (order.discountCodeId) {
-      await tx.discountCode.updateMany({
-        where: {
-          id: order.discountCodeId,
-          usedCount: { gt: 0 },
-        },
-        data: {
-          usedCount: { decrement: 1 },
-        },
-      });
-    }
+   const result = await handleFailedPayment({
+    orderId: order.id,
+    paystackResponse: JSON.parse(
+      JSON.stringify(transaction)
+    ) as Prisma.InputJsonValue,
+    failureReason:
+      typeof transaction.gateway_response === "string"
+        ? transaction.gateway_response
+        : typeof data.gateway_response === "string"
+          ? data.gateway_response
+          : "Payment failed",
+    verifiedVia: "webhook-and-api",
   });
 
+  if (!result.processed) {
+    console.info(
+      `Paystack failure event was already processed or order is no longer pending: ${order.id}.`
+    );
+    return;
+  }
   console.info(
     `Paystack failure event verified and processed for order ${order.id}.`
   );

@@ -1,0 +1,1 @@
+BEGIN; ALTER TABLE "products" ADD COLUMN "submission_store_id" TEXT; ALTER TABLE "products" ADD CONSTRAINT "products_submission_store_id_fkey" FOREIGN KEY ("submission_store_id") REFERENCES "stores"("id") ON DELETE SET NULL ON UPDATE CASCADE; CREATE INDEX "products_submission_store_id_idx" ON "products"("submission_store_id"); COMMIT;

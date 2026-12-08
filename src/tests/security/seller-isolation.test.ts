@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("@/lib/db", () => ({
   db: {
@@ -25,6 +25,7 @@ describe("Seller Tenant Isolation", () => {
       authorized: true,
       userId: "seller1",
       sellerId: "seller-profile-1",
+      storeId: "store-1",
       isOwner: true,
     } as any);
 
@@ -32,7 +33,7 @@ describe("Seller Tenant Isolation", () => {
     vi.mocked(db.sellerOffer.count).mockResolvedValue(0);
   });
 
-  it("should only query offers belonging to the authenticated seller", async () => {
+  it("should only query offers belonging to the authenticated store", async () => {
     const request = new Request(
       "http://localhost:3000/api/seller/products"
     );
@@ -46,14 +47,14 @@ describe("Seller Tenant Isolation", () => {
     expect(db.sellerOffer.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
-          sellerId: "seller-profile-1",
+          storeId: "store-1",
         }),
       })
     );
 
     expect(db.sellerOffer.count).toHaveBeenCalledWith({
       where: expect.objectContaining({
-        sellerId: "seller-profile-1",
+        storeId: "store-1",
       }),
     });
   });

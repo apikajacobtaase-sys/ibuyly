@@ -1,3 +1,4 @@
+
 // src/lib/seller-auth.ts
 import { db } from "@/lib/db";
 import { authOptions } from "@/lib/auth";
@@ -6,29 +7,44 @@ import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import type { SellerPermission } from "@/lib/permissions";
 
-const ACTIVE_SELLER_COOKIE = "ibuy_active_seller_id";
+export const ACTIVE_STORE_COOKIE = "ibuy_active_store_id";
+
+type SellerPermissions = {
+  canManageProducts: boolean;
+  canManageInventory: boolean;
+  canManageOrders: boolean;
+  canViewFinances: boolean;
+  canManageReviews: boolean;
+  canManageSettings: boolean;
+};
 
 type SellerAccessResult =
   | {
       authorized: true;
       userId: string;
       sellerId: string;
+      storeId: string;
       isOwner: boolean;
+      permissions: SellerPermissions;
     }
   | {
       authorized: false;
       response: NextResponse;
     };
 
+type PermissionSet = SellerPermissions;
+
+const OWNER_PERMISSIONS: SellerPermissions = {
+  canManageProducts: true,
+  canManageInventory: true,
+  canManageOrders: true,
+  canViewFinances: true,
+  canManageReviews: true,
+  canManageSettings: true,
+};
+
 function hasPermission(
-  membership: {
-    canManageProducts: boolean;
-    canManageInventory: boolean;
-    canManageOrders: boolean;
-    canViewFinances: boolean;
-    canManageReviews: boolean;
-    canManageSettings: boolean;
-  },
+  membership: PermissionSet,
   permission: SellerPermission
 ): boolean {
   switch (permission) {
@@ -57,7 +73,7 @@ function denied(error: string, status: number): SellerAccessResult {
 }
 
 export async function authorizeSeller(
-  permission: SellerPermission,
+  permission?: SellerPermission,
   requestedSellerId?: string
 ): Promise<SellerAccessResult> {
   const session = await getServerSession(authOptions);
@@ -85,20 +101,50 @@ export async function authorizeSeller(
   }
 
   const cookieStore = await cookies();
-  const selectedCookie = cookieStore.get(ACTIVE_SELLER_COOKIE)?.value;
+  const selectedStoreId = cookieStore.get(ACTIVE_STORE_COOKIE)?.value;
 
-  // An explicitly requested store takes precedence, but is still
-  // validated against the user's ownership or active membership.
-  let sellerId = requestedSellerId || selectedCookie;
+  let store;
 
-  // Automatically resolve accounts with exactly one eligible store.
-  if (!sellerId) {
-    const eligibleStores = await db.sellerProfile.findMany({
+  if (selectedStoreId) {
+    store = await db.store.findFirst({
+      where: {
+        id: selectedStoreId,
+        isActive: true,
+        seller: {
+          isActive: true,
+          verificationStatus: "VERIFIED",
+          ...(requestedSellerId ? { id: requestedSellerId } : {}),
+        },
+      },
+      select: {
+        id: true,
+        sellerId: true,
+        seller: {
+          select: {
+            userId: true,
+          },
+        },
+      },
+    });
+
+    if (!store) {
+      return denied("The selected store is unavailable.", 403);
+    }
+  } else {
+    const eligibleStores = await db.store.findMany({
       where: {
         isActive: true,
-        verificationStatus: "VERIFIED",
+        seller: {
+          isActive: true,
+          verificationStatus: "VERIFIED",
+          ...(requestedSellerId ? { id: requestedSellerId } : {}),
+        },
         OR: [
-          { userId },
+          {
+            seller: {
+              userId,
+            },
+          },
           {
             memberships: {
               some: {
@@ -109,12 +155,23 @@ export async function authorizeSeller(
           },
         ],
       },
-      select: { id: true },
+      select: {
+        id: true,
+        sellerId: true,
+        seller: {
+          select: {
+            userId: true,
+          },
+        },
+      },
+      orderBy: {
+        createdAt: "asc",
+      },
       take: 2,
     });
 
     if (eligibleStores.length === 0) {
-      return denied("No approved seller access", 403);
+      return denied("No approved store access.", 403);
     }
 
     if (eligibleStores.length > 1) {
@@ -122,7 +179,7 @@ export async function authorizeSeller(
         authorized: false,
         response: NextResponse.json(
           {
-            error: "Please select a seller store before continuing.",
+            error: "Please select a store before continuing.",
             code: "STORE_SELECTION_REQUIRED",
           },
           { status: 409 }
@@ -130,42 +187,29 @@ export async function authorizeSeller(
       };
     }
 
-    sellerId = eligibleStores[0].id;
+    store = eligibleStores[0];
   }
 
-  // Validate ownership of the exact selected store.
-  const ownedSeller = await db.sellerProfile.findFirst({
-    where: {
-      id: sellerId,
-      userId,
-      isActive: true,
-      verificationStatus: "VERIFIED",
-    },
-    select: { id: true },
-  });
+  const isOwner = store.seller.userId === userId;
 
-  if (ownedSeller) {
+  if (isOwner) {
     return {
       authorized: true,
       userId,
-      sellerId: ownedSeller.id,
+      sellerId: store.sellerId,
+      storeId: store.id,
       isOwner: true,
+      permissions: OWNER_PERMISSIONS,
     };
   }
 
-  // Otherwise, validate an active membership and its permissions.
-  const membership = await db.sellerMembership.findFirst({
+  const storeMembership = await db.storeMembership.findFirst({
     where: {
       userId,
-      sellerId,
+      storeId: store.id,
       isActive: true,
-      seller: {
-        isActive: true,
-        verificationStatus: "VERIFIED",
-      },
     },
     select: {
-      sellerId: true,
       canManageProducts: true,
       canManageInventory: true,
       canManageOrders: true,
@@ -175,18 +219,128 @@ export async function authorizeSeller(
     },
   });
 
-  if (!membership) {
-    return denied("No approved access to the selected seller store.", 403);
+  if (!storeMembership) {
+    return denied("No approved access to the selected store.", 403);
   }
 
-  if (!hasPermission(membership, permission)) {
-    return denied("Insufficient seller permissions", 403);
+  if (permission && !hasPermission(storeMembership, permission)) {
+    return denied("Insufficient store permissions.", 403);
   }
 
   return {
     authorized: true,
     userId,
-    sellerId: membership.sellerId,
+    sellerId: store.sellerId,
+    storeId: store.id,
     isOwner: false,
+    permissions: storeMembership,
+  };
+}
+
+export async function authorizeStoreSelection(
+  requestedStoreId: string
+): Promise<SellerAccessResult> {
+  const session = await getServerSession(authOptions);
+  const userId = session?.user?.id;
+
+  if (!userId) {
+    return denied("Authentication required", 401);
+  }
+
+  const currentUser = await db.user.findUnique({
+    where: { id: userId },
+    select: {
+      isActive: true,
+      accountStatus: true,
+    },
+  });
+
+  if (
+    !currentUser ||
+    !currentUser.isActive ||
+    currentUser.accountStatus !== "ACTIVE"
+  ) {
+    return denied("Your account is inactive or unavailable.", 403);
+  }
+
+  const store = await db.store.findFirst({
+    where: {
+      id: requestedStoreId,
+      isActive: true,
+      seller: {
+        isActive: true,
+        verificationStatus: "VERIFIED",
+      },
+      OR: [
+        {
+          seller: {
+            userId,
+          },
+        },
+        {
+          memberships: {
+            some: {
+              userId,
+              isActive: true,
+            },
+          },
+        },
+      ],
+    },
+    select: {
+      id: true,
+      sellerId: true,
+      seller: {
+        select: {
+          userId: true,
+        },
+      },
+    },
+  });
+
+  if (!store) {
+    return denied("You do not have access to this store.", 403);
+  }
+
+  const isOwner = store.seller.userId === userId;
+
+  if (isOwner) {
+    return {
+      authorized: true,
+      userId,
+      sellerId: store.sellerId,
+      storeId: store.id,
+      isOwner: true,
+      permissions: OWNER_PERMISSIONS,
+    };
+  }
+
+  const storeMembership = await db.storeMembership.findFirst({
+    where: {
+      userId,
+      storeId: store.id,
+      isActive: true,
+    },
+    select: {
+      canManageProducts: true,
+      canManageInventory: true,
+      canManageOrders: true,
+      canViewFinances: true,
+      canManageReviews: true,
+      canManageSettings: true,
+    },
+  });
+
+  if (!storeMembership) {
+    return denied("No approved access to the selected store.", 403);
+  }
+
+  return {
+    authorized: true,
+    userId,
+    sellerId: store.sellerId,
+    storeId: store.id,
+    isOwner: false,
+    permissions: storeMembership,
   };
 }

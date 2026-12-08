@@ -61,10 +61,11 @@ export async function finalizeRefundOperation(event: RefundEvent) {
       items: {
         include: {
           orderItem: {
-            select: {
-              sellerId: true,
-            },
-          },
+  select: {
+    sellerId: true,
+    storeId: true,
+  },
+},
         },
       },
     },
@@ -128,8 +129,11 @@ export async function finalizeRefundOperation(event: RefundEvent) {
           items: {
             include: {
               orderItem: {
-                select: { sellerId: true },
-              },
+  select: {
+    sellerId: true,
+    storeId: true,
+  },
+},
             },
           },
         },
@@ -219,88 +223,100 @@ export async function finalizeRefundOperation(event: RefundEvent) {
         );
       }
 
-      const sellerTotals = new Map<
-        string,
-        {
-          grossCents: number;
-          discountCents: number;
-          commissionCents: number;
-        }
-      >();
+      const storeTotals = new Map<
+  string,
+  {
+    sellerId: string;
+    storeId: string | null;
+    grossCents: number;
+    discountCents: number;
+    commissionCents: number;
+  }
+>();
 
-      for (const item of locked.items) {
-        const sellerId = item.orderItem.sellerId;
+for (const item of locked.items) {
+  const sellerId = item.orderItem.sellerId;
+  const storeId = item.orderItem.storeId ?? null;
 
-        if (!sellerId) {
-          throw new Error(
-            `Refund item ${item.orderItemId} has no seller.`
-          );
-        }
+  if (!sellerId) {
+    throw new Error(
+      `Refund item ${item.orderItemId} has no seller.`
+    );
+  }
 
-        const totals = sellerTotals.get(sellerId) ?? {
-          grossCents: 0,
-          discountCents: 0,
-          commissionCents: 0,
-        };
+  const key = JSON.stringify([sellerId, storeId]);
 
-        totals.grossCents += toCents(item.grossAmount);
-        totals.discountCents += toCents(item.discountAmount);
-        totals.commissionCents += toCents(
-          item.commissionReversal
-        );
+  const totals = storeTotals.get(key) ?? {
+    sellerId,
+    storeId,
+    grossCents: 0,
+    discountCents: 0,
+    commissionCents: 0,
+  };
 
-        sellerTotals.set(sellerId, totals);
-      }
+  totals.grossCents += toCents(item.grossAmount);
+  totals.discountCents += toCents(item.discountAmount);
+  totals.commissionCents += toCents(
+    item.commissionReversal
+  );
 
-      for (const [sellerId, totals] of sellerTotals) {
-        const description =
-          `Refund for order #${locked.orderId.slice(-8).toUpperCase()}`;
+  storeTotals.set(key, totals);
+}
 
-        // Reverse original gross merchandise sale.
-        if (totals.grossCents > 0) {
-          await tx.sellerFinancialRecord.create({
-            data: {
-              sellerId,
-              orderId: locked.orderId,
-              refundOperationId: locked.id,
-              type: "REFUND",
-              amount: -(totals.grossCents / 100),
-              currency: locked.currency,
-              description,
-            },
-          });
-        }
+for (const totals of storeTotals.values()) {
+  const { sellerId, storeId } = totals;
 
-        // Restore the seller-funded discount.
-        if (totals.discountCents > 0) {
-          await tx.sellerFinancialRecord.create({
-            data: {
-              sellerId,
-              orderId: locked.orderId,
-              refundOperationId: locked.id,
-              type: "DISCOUNT_REVERSAL",
-              amount: totals.discountCents / 100,
-              currency: locked.currency,
-              description: `${description} - Discount reversal`,
-            },
-          });
-        }
+  const description =
+    `Refund for order #${locked.orderId.slice(-8).toUpperCase()}`;
 
-        // Reverse platform commission.
-        if (totals.commissionCents > 0) {
-          await tx.sellerFinancialRecord.create({
-            data: {
-              sellerId,
-              orderId: locked.orderId,
-              refundOperationId: locked.id,
-              type: "FEE_REVERSAL",
-              amount: totals.commissionCents / 100,
-              currency: locked.currency,
-              description: `${description} - Commission reversal`,
-            },
-          });
-        }
-      }
+  // Reverse original gross merchandise sale.
+  if (totals.grossCents > 0) {
+    await tx.sellerFinancialRecord.create({
+      data: {
+        sellerId,
+        storeId,
+        orderId: locked.orderId,
+        refundOperationId: locked.id,
+        type: "REFUND",
+        amount: -(totals.grossCents / 100),
+        currency: locked.currency,
+        description,
+      },
+    });
+  }
+
+  // Restore the seller-funded discount.
+  if (totals.discountCents > 0) {
+    await tx.sellerFinancialRecord.create({
+      data: {
+        sellerId,
+        storeId,
+        orderId: locked.orderId,
+        refundOperationId: locked.id,
+        type: "DISCOUNT_REVERSAL",
+        amount: totals.discountCents / 100,
+        currency: locked.currency,
+        description: `${description} - Discount reversal`,
+      },
+    });
+  }
+
+  // Reverse platform commission.
+  if (totals.commissionCents > 0) {
+    await tx.sellerFinancialRecord.create({
+      data: {
+        sellerId,
+        storeId,
+        orderId: locked.orderId,
+        refundOperationId: locked.id,
+        type: "FEE_REVERSAL",
+        amount: totals.commissionCents / 100,
+        currency: locked.currency,
+        description: `${description} - Commission reversal`,
+      },
+    });
+  }
+}
 
       await tx.refundOperation.update({
         where: { id: locked.id },
