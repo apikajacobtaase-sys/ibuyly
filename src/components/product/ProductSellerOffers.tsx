@@ -1,4 +1,4 @@
-"use client";
+ "use client";
 
 import { useState } from "react";
 import Image from "next/image";
@@ -6,12 +6,15 @@ import { Store, ShoppingCart, Check } from "lucide-react";
 import { useCartStore } from "@/store/cartStore";
 import QuantitySelector from "@/components/QuantitySelector";
 import { triggerFlyToCart, getElementRect } from "@/lib/cartAnimation";
+import StartChatButton from "@/components/chat/StartChatButton";
 
 interface SellerOffer {
   offerId: string;
   sellerId: string;
   sellerName: string;
-  sellerLogoUrl: string | null;
+  storeId: string;
+  storeName: string;
+  storeLogoUrl: string | null;
   price: number;
   originalPrice: number | null;
   stockQuantity: number;
@@ -80,7 +83,7 @@ export default function ProductSellerOffers({
         slug,
         stockQuantity: offer.stockQuantity,
         sellerId: offer.sellerId,
-        sellerName: offer.sellerName,
+        sellerName: offer.storeName,
         quantity: 1,
       });
     } finally {
@@ -94,10 +97,11 @@ export default function ProductSellerOffers({
     <section className="mt-10 border-t border-gray-100 pt-8">
       <div className="mb-5">
         <h2 className="text-xl font-bold text-gray-900">
-          Compare sellers
+          Compare stores
         </h2>
-        <p className="text-sm text-gray-500 mt-1">
-          Choose a seller based on price and available stock.
+
+        <p className="mt-1 text-sm text-gray-500">
+          Choose a store based on price and available stock.
         </p>
       </div>
 
@@ -105,7 +109,7 @@ export default function ProductSellerOffers({
         <div className="mb-6">
           <label
             htmlFor="seller-product-variant"
-            className="block text-sm font-semibold text-gray-700 mb-2"
+            className="mb-2 block text-sm font-semibold text-gray-700"
           >
             Select product option
           </label>
@@ -145,55 +149,62 @@ export default function ProductSellerOffers({
               >
                 <div className="flex items-center gap-3">
                   <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-full border border-gray-100 bg-green-50">
-                    {offer.sellerLogoUrl ? (
+                    {offer.storeLogoUrl ? (
                       <Image
-                        src={offer.sellerLogoUrl}
-                        alt={`${offer.sellerName} store logo`}
+                        src={offer.storeLogoUrl}
+                        alt={`${offer.storeName} store logo`}
                         fill
                         sizes="44px"
                         className="object-cover"
                       />
                     ) : (
                       <span className="text-lg font-bold text-green-700">
-                        {offer.sellerName.charAt(0).toUpperCase()}
+                        {offer.storeName.charAt(0).toUpperCase()}
                       </span>
                     )}
                   </div>
 
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-semibold text-gray-900">
-                      {offer.sellerName}
+                      {offer.storeName}
                     </p>
+
                     <div className="mt-1 flex items-center gap-1 text-xs text-green-700">
                       <Check className="h-3.5 w-3.5" />
-                      Active seller
+                      Verified Store
                     </div>
                   </div>
 
                   <div className="text-right">
-                    <div className="text-right">
-                          <p className="text-lg font-bold text-red-600">
-                            GH₵{offer.price.toFixed(2)}
-                          </p>
+                    <p className="text-lg font-bold text-red-600">
+                      GH₵{offer.price.toFixed(2)}
+                    </p>
 
-                          {offer.originalPrice !== null && (
-                            <>
-                              <p className="text-xs text-gray-400 line-through">
-                                GH₵{offer.originalPrice.toFixed(2)}
-                              </p>
-                              <span className="text-[10px] font-bold text-red-600">
-                                FLASH DEAL
-                              </span>
-                            </>
-                          )}
-                        </div>
-                                            <p className="text-xs text-gray-500">
+                    {offer.originalPrice !== null && (
+                      <>
+                        <p className="text-xs text-gray-400 line-through">
+                          GH₵{offer.originalPrice.toFixed(2)}
+                        </p>
+
+                        <span className="text-[10px] font-bold text-red-600">
+                          FLASH DEAL
+                        </span>
+                      </>
+                    )}
+
+                    <p className="text-xs text-gray-500">
                       {offer.stockQuantity} available
                     </p>
                   </div>
                 </div>
 
                 <div className="mt-4 flex items-center justify-between gap-3 border-t border-gray-100 pt-3">
+                  <div className="mt-3">
+  <StartChatButton
+    offerId={offer.offerId}
+    productName={title}
+  />
+</div>
                   <span className="text-xs text-gray-500">
                     {cartQuantity > 0 ? "In your cart" : "Ready to order"}
                   </span>
@@ -233,9 +244,11 @@ export default function ProductSellerOffers({
       ) : (
         <div className="rounded-xl border border-dashed border-gray-200 p-6 text-center">
           <Store className="mx-auto mb-2 h-8 w-8 text-gray-300" />
+
           <p className="text-sm font-medium text-gray-600">
-            No active sellers for this option.
+            No active stores for this option.
           </p>
+
           <p className="mt-1 text-xs text-gray-400">
             Please select another option if available.
           </p>

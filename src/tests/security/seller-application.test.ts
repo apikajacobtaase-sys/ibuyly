@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "crypto";
 
 const mocks = vi.hoisted(() => ({
@@ -54,7 +54,9 @@ const activeUser = {
   id: "user-1",
   email: "seller@example.com",
   emailVerifiedAt: new Date(),
+  role: "CUSTOMER",
   isActive: true,
+  accountStatus: "ACTIVE",
   sellerProfile: null,
 };
 
@@ -155,22 +157,47 @@ describe("Seller application submission security", () => {
     const response = await POST(makeRequest());
 
     expect(response.status).toBe(403);
+    expect(mocks.invitationFindUnique).not.toHaveBeenCalled();
+  });
+
+  it("rejects accounts that are not ACTIVE", async () => {
+    mocks.userFindUnique.mockResolvedValue({
+      ...activeUser,
+      accountStatus: "SUSPENDED",
+    });
+
+    const response = await POST(makeRequest());
+
+    expect(response.status).toBe(403);
+    expect(mocks.invitationFindUnique).not.toHaveBeenCalled();
+  });
+
+  it("rejects accounts that are not CUSTOMER", async () => {
+    mocks.userFindUnique.mockResolvedValue({
+      ...activeUser,
+      role: "SELLER_OWNER",
+    });
+
+    const response = await POST(makeRequest());
+
+    expect(response.status).toBe(403);
+    expect(mocks.invitationFindUnique).not.toHaveBeenCalled();
   });
 
   it("allows active accounts with unverified email addresses when invitation is valid", async () => {
-  mocks.userFindUnique.mockResolvedValue({
-    ...activeUser,
-    emailVerifiedAt: null,
+    mocks.userFindUnique.mockResolvedValue({
+      ...activeUser,
+      emailVerifiedAt: null,
+    });
+
+    const response = await POST(makeRequest());
+    const data = await response.json();
+
+    expect(response.status).toBe(201);
+    expect(data.success).toBe(true);
+    expect(mocks.invitationFindUnique).toHaveBeenCalled();
+    expect(mocks.transaction).toHaveBeenCalled();
   });
-
-  const response = await POST(makeRequest());
-  const data = await response.json();
-
-  expect(response.status).toBe(201);
-  expect(data.success).toBe(true);
-  expect(mocks.invitationFindUnique).toHaveBeenCalled();
-  expect(mocks.transaction).toHaveBeenCalled();
-});
 
   it("rejects existing seller accounts", async () => {
     mocks.userFindUnique.mockResolvedValue({
@@ -217,6 +244,7 @@ describe("Seller application submission security", () => {
     const response = await POST(makeRequest());
 
     expect(response.status).toBe(400);
+    expect(mocks.transaction).not.toHaveBeenCalled();
   });
 
   it("rejects already redeemed invitations", async () => {
@@ -228,6 +256,19 @@ describe("Seller application submission security", () => {
     const response = await POST(makeRequest());
 
     expect(response.status).toBe(400);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects invitations already linked to an application", async () => {
+    mocks.invitationFindUnique.mockResolvedValue({
+      ...validInvitation,
+      applicationId: "existing-application",
+    });
+
+    const response = await POST(makeRequest());
+
+    expect(response.status).toBe(400);
+    expect(mocks.transaction).not.toHaveBeenCalled();
   });
 
   it("rejects applicants with an existing pending application", async () => {
@@ -261,6 +302,14 @@ describe("Seller application submission security", () => {
 
     expect(mocks.invitationFindUnique).toHaveBeenCalledWith({
       where: { tokenHash },
+      select: {
+        id: true,
+        email: true,
+        expiresAt: true,
+        redeemedAt: true,
+        revokedAt: true,
+        applicationId: true,
+      },
     });
 
     expect(mocks.invitationUpdateMany).toHaveBeenCalledWith(
@@ -272,17 +321,22 @@ describe("Seller application submission security", () => {
           revokedAt: null,
           applicationId: null,
         }),
+        data: expect.objectContaining({
+          redeemedAt: expect.any(Date),
+          acceptedById: "user-1",
+        }),
       })
     );
 
     expect(mocks.applicationCreate).toHaveBeenCalledWith({
-      data: {
+      data: expect.objectContaining({
         userId: "user-1",
         businessName: "Jacob Electronics",
         businessType: "Electronics Retail",
         description: "A retail business selling quality electronic products.",
         status: "PENDING",
-      },
+        submittedAt: expect.any(Date),
+      }),
     });
 
     expect(mocks.invitationUpdate).toHaveBeenCalledWith({
@@ -294,6 +348,7 @@ describe("Seller application submission security", () => {
       expect.objectContaining({
         userId: "user-1",
         action: "SELLER_APPLICATION_SUBMITTED",
+        resourceType: "SellerApplication",
         resourceId: "application-1",
       })
     );
@@ -306,5 +361,17 @@ describe("Seller application submission security", () => {
       expect.any(Function),
       { isolationLevel: "Serializable" }
     );
+  });
+
+  it("returns a conflict when the transaction encounters a serialization error", async () => {
+    mocks.transaction.mockRejectedValue({
+      code: "P2034",
+    });
+
+    const response = await POST(makeRequest());
+    const data = await response.json();
+
+    expect(response.status).toBe(409);
+    expect(data.error).toContain("conflicted with another request");
   });
 });

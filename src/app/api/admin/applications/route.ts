@@ -1,4 +1,3 @@
-
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
@@ -25,7 +24,7 @@ const REVIEWABLE_STATUSES = [
   "PENDING",
   "UNDER_REVIEW",
   "NEEDS_INFO",
-];
+] as const;
 
 class ApplicationReviewError extends Error {
   constructor(
@@ -69,29 +68,65 @@ export async function GET() {
             verificationStatus: true,
           },
         },
+        reviews: {
+          orderBy: {
+            createdAt: "desc",
+          },
+          include: {
+            reviewer: {
+              select: {
+                id: true,
+                email: true,
+                firstName: true,
+                lastName: true,
+                role: true,
+              },
+            },
+          },
+        },
       },
       orderBy: { createdAt: "desc" },
     });
 
-    return NextResponse.json({
-      applications: applications.map((application) => ({
-        id: application.id,
-        businessName: application.businessName,
-        businessType: application.businessType,
-        description: application.description,
-        documents: application.documents,
-        status: application.status,
-        rejectionReason: application.rejectionReason,
-        adminNotes: application.adminNotes,
-        requestedQuestions: application.requestedQuestions,
-        submittedAnswers: application.submittedAnswers,
-        userEmail: application.user.email,
-        userName: `${application.user.firstName || ""} ${application.user.lastName || ""}`.trim(),
-        hasSellerProfile: !!application.sellerProfile,
-        createdAt: application.createdAt,
-        reviewedAt: application.reviewedAt,
-      })),
-    });
+    return NextResponse.json(
+      {
+        applications: applications.map((application) => ({
+          id: application.id,
+          businessName: application.businessName,
+          legalBusinessName: application.legalBusinessName,
+          businessType: application.businessType,
+          description: application.description,
+          businessRegistrationNumber:
+            application.businessRegistrationNumber,
+          businessAddress: application.businessAddress,
+          businessPhone: application.businessPhone,
+          businessEmail: application.businessEmail,
+          websiteUrl: application.websiteUrl,
+          proposedStoreName: application.proposedStoreName,
+          proposedStoreDescription:
+            application.proposedStoreDescription,
+          documents: application.documents,
+          status: application.status,
+          rejectionReason: application.rejectionReason,
+          adminNotes: application.adminNotes,
+          requestedQuestions: application.requestedQuestions,
+          submittedAnswers: application.submittedAnswers,
+          userEmail: application.user.email,
+          userName: `${application.user.firstName || ""} ${application.user.lastName || ""}`.trim(),
+          hasSellerProfile: Boolean(application.sellerProfile),
+          sellerProfile: application.sellerProfile,
+          reviews: application.reviews,
+          createdAt: application.createdAt,
+          submittedAt: application.submittedAt,
+          reviewedAt: application.reviewedAt,
+        })),
+      },
+      {
+        headers: {
+          "Cache-Control": "no-store, private",
+        },
+      }
+    );
   } catch (error) {
     console.error("Failed to fetch seller applications:", error);
 
@@ -138,13 +173,14 @@ export async function POST(req: Request) {
       );
     }
 
+    // Only SUPER_ADMIN has final approval and rejection authority.
     if (
       (action === "APPROVE" || action === "REJECT") &&
       user.role !== "SUPER_ADMIN"
     ) {
       return NextResponse.json(
         {
-          error: "Only SUPER_ADMIN can approve or reject seller applications",
+          error: "Only SUPER_ADMIN can approve or reject seller applications.",
         },
         { status: 403 }
       );
@@ -152,7 +188,7 @@ export async function POST(req: Request) {
 
     if (action === "REJECT" && !reason) {
       return NextResponse.json(
-        { error: "A rejection reason is required" },
+        { error: "A rejection reason is required." },
         { status: 400 }
       );
     }
@@ -168,6 +204,9 @@ export async function POST(req: Request) {
               select: {
                 id: true,
                 email: true,
+                role: true,
+                isActive: true,
+                accountStatus: true,
               },
             },
             sellerProfile: {
@@ -181,30 +220,47 @@ export async function POST(req: Request) {
 
         if (!application) {
           throw new ApplicationReviewError(
-            "Application not found",
+            "Application not found.",
             404
           );
         }
 
-        if (!REVIEWABLE_STATUSES.includes(application.status)) {
+        if (!REVIEWABLE_STATUSES.includes(
+          application.status as (typeof REVIEWABLE_STATUSES)[number]
+        )) {
           throw new ApplicationReviewError(
-            "This application has already been reviewed and cannot be processed again",
+            "This application has already been reviewed and cannot be processed again.",
             409
           );
         }
 
+        if (action === "APPROVE") {
+          if (
+            application.user.role !== "CUSTOMER" ||
+            !application.user.isActive ||
+            application.user.accountStatus !== "ACTIVE"
+          ) {
+            throw new ApplicationReviewError(
+              "The applicant's account is no longer eligible for seller approval.",
+              409
+            );
+          }
+        }
+
+        const newStatus =
+          action === "APPROVE"
+            ? "APPROVED"
+            : action === "REJECT"
+              ? "REJECTED"
+              : "NEEDS_INFO";
+
         const claimed = await tx.sellerApplication.updateMany({
           where: {
             id: applicationId,
-            status: { in: REVIEWABLE_STATUSES },
+            status: { in: [...REVIEWABLE_STATUSES] },
           },
           data: {
-            status:
-              action === "APPROVE"
-                ? "APPROVED"
-                : action === "REJECT"
-                  ? "REJECTED"
-                  : "NEEDS_INFO",
+            status: newStatus,
             reviewedBy: user.id,
             reviewedAt,
             ...(action === "APPROVE"
@@ -219,7 +275,7 @@ export async function POST(req: Request) {
                   }
                 : {
                     adminNotes:
-                      notes || "Additional information requested",
+                      notes || "Additional information requested.",
                     requestedQuestions: questions || [],
                     submittedAnswers: [],
                   }),
@@ -228,10 +284,29 @@ export async function POST(req: Request) {
 
         if (claimed.count !== 1) {
           throw new ApplicationReviewError(
-            "This application has already been processed",
+            "This application has already been processed.",
             409
           );
         }
+
+        // Persist an auditable history of every review decision.
+        await tx.sellerApplicationReview.create({
+          data: {
+            applicationId,
+            reviewerId: user.id,
+            action,
+            previousStatus: application.status,
+            newStatus,
+            note:
+              action === "REJECT"
+                ? reason
+                : action === "NEEDS_INFO"
+                  ? notes ||
+                    questions?.map((item) => item.question).join("; ") ||
+                    "Additional information requested."
+                  : notes || "Seller application approved.",
+          },
+        });
 
         let sellerProfileId: string | null = null;
 
@@ -241,7 +316,7 @@ export async function POST(req: Request) {
               application.sellerProfile.userId !== application.userId
             ) {
               throw new ApplicationReviewError(
-                "Seller profile ownership mismatch",
+                "Seller profile ownership mismatch.",
                 409
               );
             }
@@ -251,6 +326,9 @@ export async function POST(req: Request) {
             await tx.sellerProfile.update({
               where: { id: sellerProfileId },
               data: {
+                businessName: application.businessName,
+                businessType: application.businessType,
+                description: application.description,
                 verificationStatus: "VERIFIED",
                 verifiedAt: reviewedAt,
                 isActive: true,
@@ -291,8 +369,7 @@ export async function POST(req: Request) {
             );
           }
 
-          // Every approved seller must have at least one store.
-          // Preserve existing stores and avoid duplicate initialization.
+          // Provision an approved, active initial store.
           const existingStore = await tx.store.findFirst({
             where: {
               sellerId: sellerProfileId,
@@ -304,27 +381,34 @@ export async function POST(req: Request) {
 
           if (!existingStore) {
             const storeName =
-              application.businessName.trim() || "My Store";
+              application.proposedStoreName?.trim() ||
+              application.businessName.trim() ||
+              "My Store";
 
             await tx.store.create({
               data: {
                 sellerId: sellerProfileId,
                 name: storeName,
-                slug: createStoreSlug(
-                  storeName,
-                  sellerProfileId
-                ),
-                description: application.description || null,
+                slug: createStoreSlug(storeName, sellerProfileId),
+                description:
+                  application.proposedStoreDescription ||
+                  application.description ||
+                  null,
+                approvalStatus: "APPROVED",
+                isActive: true,
+                submittedAt: reviewedAt,
+                reviewedAt,
+                reviewedById: user.id,
+                reviewNote: "Initial store provisioned upon seller approval.",
               },
             });
           }
 
-          // Ownership is derived from SellerProfile.userId.
-          // No redundant OWNER SellerMembership is created.
-
           await tx.sellerApplication.update({
             where: { id: applicationId },
-            data: { sellerProfileId },
+            data: {
+              sellerProfileId,
+            },
           });
         }
 
@@ -340,7 +424,7 @@ export async function POST(req: Request) {
               : action === "NEEDS_INFO"
                 ? notes ||
                   questions?.map((item) => item.question).join("; ") ||
-                  "Please provide additional documentation."
+                  "Please provide additional information."
                 : undefined,
         };
       },
@@ -427,7 +511,7 @@ export async function POST(req: Request) {
 
     return NextResponse.json({
       success: true,
-      message: "Application review completed",
+      message: "Application review completed.",
       emailSent,
       inAppNotificationSent,
     });
@@ -457,7 +541,7 @@ export async function POST(req: Request) {
     console.error("Application review error:", error);
 
     return NextResponse.json(
-      { error: "Failed to process application" },
+      { error: "Failed to process application." },
       { status: 500 }
     );
   }

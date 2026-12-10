@@ -1,4 +1,4 @@
- import { db } from "@/lib/db";
+import { db } from "@/lib/db";
 import { authOptions } from "@/lib/auth";
 import { getServerSession } from "next-auth";
 import { NextResponse } from "next/server";
@@ -6,6 +6,12 @@ import { NextResponse } from "next/server";
 export const runtime = "nodejs";
 
 type ReturnAction = "APPROVE" | "REJECT" | "RECEIVE";
+
+const ACTION_MESSAGES: Record<ReturnAction, string> = {
+  APPROVE: "Return request approved successfully.",
+  REJECT: "Return request rejected successfully.",
+  RECEIVE: "Returned item marked as received successfully.",
+};
 
 export async function PATCH(
   req: Request,
@@ -22,20 +28,54 @@ export async function PATCH(
     }
 
     const { id } = await params;
-    const body = await req.json();
 
-    const action = body.action as ReturnAction;
-    const reviewNote =
-      typeof body.reviewNote === "string"
-        ? body.reviewNote.trim()
-        : "";
+    let body: unknown;
 
-    if (!["APPROVE", "REJECT", "RECEIVE"].includes(action)) {
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json(
+        { error: "Invalid JSON request body." },
+        { status: 400 }
+      );
+    }
+
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json(
+        { error: "Invalid request body." },
+        { status: 400 }
+      );
+    }
+
+    const data = body as Record<string, unknown>;
+    const action = data.action;
+
+    if (
+      typeof action !== "string" ||
+      !["APPROVE", "REJECT", "RECEIVE"].includes(action)
+    ) {
       return NextResponse.json(
         { error: "Invalid return action." },
         { status: 400 }
       );
     }
+
+    const validAction = action as ReturnAction;
+
+    if (
+      data.reviewNote !== undefined &&
+      typeof data.reviewNote !== "string"
+    ) {
+      return NextResponse.json(
+        { error: "Review note must be a string." },
+        { status: 400 }
+      );
+    }
+
+    const reviewNote =
+      typeof data.reviewNote === "string"
+        ? data.reviewNote.trim()
+        : "";
 
     if (reviewNote.length > 1000) {
       return NextResponse.json(
@@ -77,12 +117,14 @@ export async function PATCH(
 
       const now = new Date();
 
-      if (action === "APPROVE") {
+      let updated;
+
+      if (validAction === "APPROVE") {
         if (returnRequest.status !== "REQUESTED") {
           throw new Error("INVALID_APPROVAL_STATUS");
         }
 
-        return tx.return.update({
+        updated = await tx.return.update({
           where: { id },
           data: {
             status: "APPROVED",
@@ -91,14 +133,12 @@ export async function PATCH(
             ...(reviewNote ? { reviewNote } : {}),
           },
         });
-      }
-
-      if (action === "REJECT") {
+      } else if (validAction === "REJECT") {
         if (returnRequest.status !== "REQUESTED") {
           throw new Error("INVALID_REJECTION_STATUS");
         }
 
-        return tx.return.update({
+        updated = await tx.return.update({
           where: { id },
           data: {
             status: "REJECTED",
@@ -107,27 +147,51 @@ export async function PATCH(
             ...(reviewNote ? { reviewNote } : {}),
           },
         });
+      } else {
+        if (returnRequest.status !== "APPROVED") {
+          throw new Error("INVALID_RECEIVE_STATUS");
+        }
+
+        updated = await tx.return.update({
+          where: { id },
+          data: {
+            status: "RECEIVED",
+            receivedAt: now,
+            ...(reviewNote ? { reviewNote } : {}),
+          },
+        });
       }
 
-      if (returnRequest.status !== "APPROVED") {
-        throw new Error("INVALID_RECEIVE_STATUS");
-      }
-
-      return tx.return.update({
-        where: { id },
+      await tx.auditLog.create({
         data: {
-          status: "RECEIVED",
-          receivedAt: now,
-          ...(reviewNote ? { reviewNote } : {}),
+          userId: session.user.id,
+          action: `RETURN_${validAction === "RECEIVE" ? "RECEIVED" : validAction === "APPROVE" ? "APPROVED" : "REJECTED"}`,
+          resourceType: "Return",
+          resourceId: id,
+          metadata: {
+            orderId: returnRequest.orderId,
+            previousStatus: returnRequest.status,
+            newStatus: updated.status,
+            reviewNote: reviewNote || null,
+          },
         },
       });
+
+      return updated;
     });
 
-    return NextResponse.json({
-      success: true,
-      message: `Return request ${action.toLowerCase()}d successfully.`,
-      return: updatedReturn,
-    });
+    return NextResponse.json(
+      {
+        success: true,
+        message: ACTION_MESSAGES[validAction],
+        return: updatedReturn,
+      },
+      {
+        headers: {
+          "Cache-Control": "no-store",
+        },
+      }
+    );
   } catch (error) {
     const errors: Record<string, { message: string; status: number }> = {
       RETURN_NOT_FOUND: {

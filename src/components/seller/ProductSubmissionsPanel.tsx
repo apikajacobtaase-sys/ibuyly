@@ -202,6 +202,12 @@ export default function ProductSubmissionsPanel() {
                       Submitted:{" "}
                       {new Date(submission.createdAt).toLocaleDateString()}
                     </span>
+                    {submission.reviewedAt && (
+  <span>
+    Reviewed:{" "}
+    {new Date(submission.reviewedAt).toLocaleDateString()}
+  </span>
+)}
                   </div>
 
                   {submission.status === "REJECTED" && (

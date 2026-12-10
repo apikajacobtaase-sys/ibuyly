@@ -32,6 +32,8 @@ model User {
   addresses                 Address[]
   buyerConversations        Conversation[]            @relation("BuyerConversations")
   sellerConversations       Conversation[]            @relation("SellerConversations")
+  sellerApplicationReviews  SellerApplicationReview[] @relation("SellerApplicationReviewer")
+  sellerInvitationsAccepted SellerInvitation[]        @relation("SellerInvitationAcceptedBy")
   sentMessages              Message[]
   notifications             Notification[]
   reviewsGiven              SellerReview[]            @relation("BuyerReviews")
@@ -81,57 +83,173 @@ model UserProfile {
 }
 
 model SellerProfile {
-  id                     String                  @id @default(cuid())
-  userId                 String                  @unique @map("user_id")
-  businessName           String                  @map("business_name")
-  businessType           String?                 @map("business_type")
-  description            String?
-  logoUrl                String?                 @map("logo_url")
-  verificationStatus     VerificationStatus      @default(PENDING) @map("verification_status")
-  verifiedAt             DateTime?               @map("verified_at")
-  isActive               Boolean                 @default(true) @map("is_active")
-  paystackSubaccountCode String?                 @map("paystack_subaccount_code")
-  flutterwaveAccountId   String?                 @map("flutterwave_account_id")
-  commissionRate         Decimal                 @default(5.0) @map("commission_rate") @db.Decimal(5, 2)
-  createdAt              DateTime                @default(now()) @map("created_at")
-  updatedAt              DateTime                @updatedAt @map("updated_at")
-  notifications          Notification[]
-  reviews                SellerReview[]
-  discountCodes          DiscountCode[]
-  disputes               Dispute[]
-  payouts                Payout[]
-  products               Product[]
-  application            SellerApplication?
-  financialRecords       SellerFinancialRecord[]
-  memberships            SellerMembership[]
-  stores                 Store[]
-  sellerOffers           SellerOffer[]
-  conciergeInteractions  ConciergeInteraction[]
-  user                   User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
-  trustMetric            SellerTrustMetric?
+  id           String  @id @default(cuid())
+  userId       String  @unique @map("user_id")
+  businessName String  @map("business_name")
+  businessType String? @map("business_type")
+  description  String?
+  logoUrl      String? @map("logo_url")
+
+  verificationStatus VerificationStatus @default(PENDING) @map("verification_status")
+  verifiedAt         DateTime?          @map("verified_at")
+  isActive           Boolean            @default(false) @map("is_active")
+
+  paystackSubaccountCode String? @map("paystack_subaccount_code")
+  flutterwaveAccountId   String? @map("flutterwave_account_id")
+  commissionRate         Decimal @default(5.0) @map("commission_rate") @db.Decimal(5, 2)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  notifications         Notification[]
+  reviews               SellerReview[]
+  discountCodes         DiscountCode[]
+  disputes              Dispute[]
+  payouts               Payout[]
+  products              Product[]
+  application           SellerApplication?
+  financialRecords      SellerFinancialRecord[]
+  memberships           SellerMembership[]
+  stores                Store[]
+  sellerOffers          SellerOffer[]
+  conciergeInteractions ConciergeInteraction[]
+  settlements           StoreSettlement[]
+  user                  User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  trustMetric           SellerTrustMetric?
 
   @@map("seller_profiles")
 }
 
 model Store {
-  id                 String                  @id @default(cuid())
-  sellerId           String                  @map("seller_id")
-  name               String
-  slug               String                  @unique
-  description        String?
-  logoUrl            String?                 @map("logo_url")
-  isActive           Boolean                 @default(true) @map("is_active")
-  createdAt          DateTime                @default(now()) @map("created_at")
-  updatedAt          DateTime                @updatedAt @map("updated_at")
-  orderItems         OrderItem[]
-  seller             SellerProfile           @relation(fields: [sellerId], references: [id], onDelete: Cascade)
-  productSubmissions Product[]               @relation("ProductSubmissionStore")
-  financialRecords   SellerFinancialRecord[]
-  memberships        StoreMembership[]
-  offers             SellerOffer[]
+  id          String  @id @default(cuid())
+  sellerId    String  @map("seller_id")
+  name        String
+  slug        String  @unique
+  description String?
+  logoUrl     String? @map("logo_url")
+
+  approvalStatus StoreApprovalStatus @default(APPROVED) @map("approval_status")
+  isActive       Boolean             @default(true) @map("is_active")
+
+  submittedAt  DateTime? @map("submitted_at")
+  reviewedAt   DateTime? @map("reviewed_at")
+  reviewedById String?   @map("reviewed_by_id")
+  reviewNote   String?   @map("review_note")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  orderItems             OrderItem[]
+  seller                 SellerProfile                @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  productSubmissions     Product[]                    @relation("ProductSubmissionStore")
+  commissionRateOverride Decimal?                     @map("commission_rate_override") @db.Decimal(5, 2)
+  settlementAccount      StoreSettlementAccount?
+  settlementVerification StoreSettlementVerification?
+  settlements            StoreSettlement[]
+  conversations          Conversation[]
+  financialRecords       SellerFinancialRecord[]
+  memberships            StoreMembership[]
+  offers                 SellerOffer[]
 
   @@index([sellerId])
+  @@index([approvalStatus])
+  @@index([approvalStatus, submittedAt])
   @@map("stores")
+}
+
+model StoreSettlementAccount {
+  id                     String                  @id @default(cuid())
+  storeId                String                  @unique @map("store_id")
+  provider               SettlementProvider
+  accountName            String                  @map("account_name")
+  encryptedAccountNumber String                  @map("encrypted_account_number")
+  accountNumberLast4     String                  @map("account_number_last4")
+  paystackRecipientCode  String?                 @unique @map("paystack_recipient_code")
+  status                 SettlementAccountStatus @default(PENDING)
+
+  verificationCodeHash      String?   @map("verification_code_hash")
+  verificationCodeExpiresAt DateTime? @map("verification_code_expires_at")
+  verificationAttempts      Int       @default(0) @map("verification_attempts")
+  verificationMaxAttempts   Int       @default(5) @map("verification_max_attempts")
+  verificationResendCount   Int       @default(0) @map("verification_resend_count")
+  verificationSentAt        DateTime? @map("verification_sent_at")
+  verificationLockedAt      DateTime? @map("verification_locked_at")
+  verificationProviderRef   String?   @map("verification_provider_ref")
+
+  verifiedAt DateTime? @map("verified_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+  updatedAt  DateTime  @updatedAt @map("updated_at")
+
+  store       Store             @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  settlements StoreSettlement[]
+
+  @@map("store_settlement_accounts")
+}
+
+model StoreSettlement {
+  id        String  @id @default(cuid())
+  storeId   String  @map("store_id")
+  orderId   String  @map("order_id")
+  sellerId  String  @map("seller_id")
+  accountId String? @map("account_id")
+
+  currency         String  @default("GHS")
+  grossAmount      Decimal @map("gross_amount") @db.Decimal(12, 2)
+  commissionRate   Decimal @map("commission_rate") @db.Decimal(5, 2)
+  commissionAmount Decimal @map("commission_amount") @db.Decimal(12, 2)
+  netAmount        Decimal @map("net_amount") @db.Decimal(12, 2)
+
+  status StoreSettlementStatus @default(PENDING)
+
+  provider              SettlementProvider?
+  recipientCode         String?             @map("recipient_code")
+  recipientName         String?             @map("recipient_name")
+  recipientAccountLast4 String?             @map("recipient_account_last4")
+
+  transferReference    String? @unique @map("transfer_reference")
+  providerTransferCode String? @unique @map("provider_transfer_code")
+  idempotencyKey       String  @unique @map("idempotency_key")
+
+  attemptCount  Int       @default(0) @map("attempt_count")
+  lastAttemptAt DateTime? @map("last_attempt_at")
+  nextRetryAt   DateTime? @map("next_retry_at")
+
+  failureReason String?   @map("failure_reason")
+  initiatedAt   DateTime? @map("initiated_at")
+  completedAt   DateTime? @map("completed_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  store   Store                   @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  order   Order                   @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  seller  SellerProfile           @relation(fields: [sellerId], references: [id], onDelete: Restrict)
+  account StoreSettlementAccount? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+
+  events SettlementEvent[]
+
+  @@unique([storeId, orderId])
+  @@index([storeId, status])
+  @@index([sellerId])
+  @@index([orderId])
+  @@index([status, nextRetryAt])
+  @@index([status, createdAt])
+  @@map("store_settlements")
+}
+
+model SettlementEvent {
+  id           String              @id @default(cuid())
+  settlementId String              @map("settlement_id")
+  eventType    SettlementEventType @map("event_type")
+  reference    String?             @unique
+  description  String?
+  metadata     Json?
+  createdAt    DateTime            @default(now()) @map("created_at")
+
+  settlement StoreSettlement @relation(fields: [settlementId], references: [id], onDelete: Restrict)
+
+  @@index([settlementId, createdAt])
+  @@map("settlement_events")
 }
 
 model SellerTrustMetric {
@@ -261,7 +379,7 @@ model ProductVariant {
   price             Decimal       @db.Decimal(10, 2)
   compareAtPrice    Decimal?      @map("compare_at_price") @db.Decimal(10, 2)
   costPrice         Decimal?      @map("cost_price") @db.Decimal(10, 2)
-  stockQuantity     Int           @default(0) @map("stock_quantity")
+  stockQuantity     Int           @default(0)
   lowStockThreshold Int           @default(5) @map("low_stock_threshold")
   attributes        Json?
   isActive          Boolean       @default(true) @map("is_active")
@@ -341,6 +459,7 @@ model Order {
   reviews             SellerReview[]
   disputes            Dispute[]
   items               OrderItem[]
+  settlements         StoreSettlement[]
   discountCode        DiscountCode?        @relation(fields: [discountCodeId], references: [id])
   shippingAddress     Address?             @relation(fields: [shippingAddressId], references: [id])
   user                User                 @relation(fields: [userId], references: [id])
@@ -774,47 +893,82 @@ model AIConversation {
 }
 
 model SellerApplication {
-  id                 String            @id @default(cuid())
-  userId             String            @map("user_id")
-  businessName       String            @map("business_name")
-  businessType       String?           @map("business_type")
-  description        String?
+  id     String @id @default(cuid())
+  userId String @map("user_id")
+
+  // Business information
+  businessName               String                    @map("business_name")
+  legalBusinessName          String?                   @map("legal_business_name")
+  businessType               String?                   @map("business_type")
+  description                String?
+  businessRegistrationNumber String?                   @map("business_registration_number")
+  businessAddress            String?                   @map("business_address")
+  businessPhone              String?                   @map("business_phone")
+  businessEmail              String?                   @map("business_email")
+  websiteUrl                 String?                   @map("website_url")
+  reviews                    SellerApplicationReview[]
+
+  // Initial store information
+  proposedStoreName        String? @map("proposed_store_name")
+  proposedStoreDescription String? @map("proposed_store_description")
+
+  // Submitted documents and additional information
   documents          Json?
-  rejectionReason    String?           @map("rejection_reason")
-  adminNotes         String?           @map("admin_notes")
-  requestedQuestions Json?             @map("requested_questions")
-  submittedAnswers   Json?             @map("submitted_answers")
-  reviewedBy         String?           @map("reviewed_by")
-  reviewedAt         DateTime?         @map("reviewed_at")
-  sellerProfileId    String?           @unique @map("seller_profile_id")
-  createdAt          DateTime          @default(now()) @map("created_at")
-  updatedAt          DateTime          @updatedAt @map("updated_at")
-  status             String            @default("PENDING")
-  sellerProfile      SellerProfile?    @relation(fields: [sellerProfileId], references: [id])
-  invitation         SellerInvitation?
-  user               User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  requestedQuestions Json? @map("requested_questions")
+  submittedAnswers   Json? @map("submitted_answers")
+
+  // Application review
+  status          SellerApplicationStatus @default(PENDING)
+  rejectionReason String?                 @map("rejection_reason")
+  adminNotes      String?                 @map("admin_notes")
+  reviewedBy      String?                 @map("reviewed_by")
+  reviewedAt      DateTime?               @map("reviewed_at")
+  submittedAt     DateTime?               @map("submitted_at")
+
+  // Seller profile created after approval
+  sellerProfileId String? @unique @map("seller_profile_id")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  sellerProfile SellerProfile?    @relation(fields: [sellerProfileId], references: [id])
+  invitation    SellerInvitation?
+  user          User              @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
   @@index([status])
+  @@index([status, submittedAt])
+  @@index([reviewedBy])
   @@map("seller_applications")
 }
 
 model SellerInvitation {
-  id            String    @id @default(cuid())
+  id            String  @id @default(cuid())
   email         String
-  tokenHash     String    @unique @map("token_hash")
-  invitedBy     String    @map("invited_by")
-  applicationId String?   @unique @map("application_id")
-  expiresAt     DateTime  @map("expires_at")
-  redeemedAt    DateTime? @map("redeemed_at")
-  revokedAt     DateTime? @map("revoked_at")
-  createdAt     DateTime  @default(now()) @map("created_at")
+  tokenHash     String  @unique @map("token_hash")
+  invitedBy     String  @map("invited_by")
+  applicationId String? @unique @map("application_id")
+
+  expiresAt  DateTime  @map("expires_at")
+  redeemedAt DateTime? @map("redeemed_at")
+  revokedAt  DateTime? @map("revoked_at")
+
+  acceptedById String?   @map("accepted_by_id")
+  lastSentAt   DateTime? @map("last_sent_at")
+  sendCount    Int       @default(1) @map("send_count")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
 
   inviter     User               @relation("SellerInvitationInviter", fields: [invitedBy], references: [id])
+  acceptedBy  User?              @relation("SellerInvitationAcceptedBy", fields: [acceptedById], references: [id])
   application SellerApplication? @relation(fields: [applicationId], references: [id])
 
   @@index([email])
   @@index([invitedBy])
+  @@index([acceptedById])
+  @@index([expiresAt])
+  @@index([redeemedAt, revokedAt])
   @@map("seller_invitations")
 }
 
@@ -834,13 +988,14 @@ model AuditLog {
 }
 
 model PlatformSettings {
-  id                 String    @id @default("platform")
-  maintenanceMode    Boolean   @default(false) @map("maintenance_mode")
-  maintenanceMessage String?   @map("maintenance_message")
-  expectedBackAt     DateTime? @map("expected_back_at")
-  updatedById        String?   @map("updated_by_id")
-  createdAt          DateTime  @default(now()) @map("created_at")
-  updatedAt          DateTime  @updatedAt @map("updated_at")
+  id                    String    @id @default("platform")
+  maintenanceMode       Boolean   @default(false) @map("maintenance_mode")
+  maintenanceMessage    String?   @map("maintenance_message")
+  expectedBackAt        DateTime? @map("expected_back_at")
+  updatedById           String?   @map("updated_by_id")
+  createdAt             DateTime  @default(now()) @map("created_at")
+  updatedAt             DateTime  @updatedAt @map("updated_at")
+  defaultCommissionRate Decimal   @default(5.0) @map("default_commission_rate") @db.Decimal(5, 2)
 
   @@map("platform_settings")
 }
@@ -1079,6 +1234,8 @@ model Conversation {
   productId String?
   updatedAt DateTime  @default(now()) @updatedAt
   buyer     User      @relation("BuyerConversations", fields: [buyerId], references: [id])
+  store     Store?    @relation(fields: [storeId], references: [id], onDelete: SetNull)
+  storeId   String?   @map("store_id")
   product   Product?  @relation(fields: [productId], references: [id])
   seller    User      @relation("SellerConversations", fields: [sellerId], references: [id])
   messages  Message[]
@@ -1107,6 +1264,15 @@ model Wishlist {
   @@map("wishlists")
 }
 
+enum SellerApplicationStatus {
+  DRAFT
+  PENDING
+  UNDER_REVIEW
+  NEEDS_INFO
+  APPROVED
+  REJECTED
+}
+
 enum UserRole {
   CUSTOMER
   DELIVERY_PERSONNEL
@@ -1115,6 +1281,13 @@ enum UserRole {
   SUPPORT
   ADMIN
   SUPER_ADMIN
+}
+
+enum StoreApprovalStatus {
+  PENDING_REVIEW
+  APPROVED
+  REJECTED
+  SUSPENDED
 }
 
 enum DeliveryPersonnelStatus {
@@ -1362,4 +1535,78 @@ model DeliveryAssignment {
   @@index([deliveryPersonnelUserId, status])
   @@index([assignedById])
   @@map("delivery_assignments")
+}
+
+enum SettlementProvider {
+  MTN
+  TELECEL
+}
+
+enum SettlementAccountStatus {
+  PENDING
+  ACTIVE
+  SUSPENDED
+}
+
+enum StoreSettlementStatus {
+  PENDING
+  PROCESSING
+  SUCCESSFUL
+  FAILED
+  REVERSED
+  REQUIRES_RECONCILIATION
+}
+
+enum SettlementEventType {
+  CREATED
+  TRANSFER_INITIATED
+  TRANSFER_SUCCESS
+  TRANSFER_FAILED
+  TRANSFER_REVERSED
+  RETRY_SCHEDULED
+  RECONCILIATION_REQUIRED
+  RECONCILED
+}
+
+model StoreSettlementVerification {
+  id                     String             @id @default(cuid())
+  storeId                String             @unique @map("store_id")
+  provider               SettlementProvider
+  accountName            String             @map("account_name")
+  encryptedAccountNumber String             @map("encrypted_account_number")
+  accountNumberLast4     String             @map("account_number_last4")
+  phoneNumber            String             @map("phone_number")
+  otpHash                String             @map("otp_hash")
+  expiresAt              DateTime           @map("expires_at")
+  attempts               Int                @default(0)
+  resendCount            Int                @default(0) @map("resend_count")
+  lastSentAt             DateTime           @default(now()) @map("last_sent_at")
+  createdAt              DateTime           @default(now()) @map("created_at")
+  updatedAt              DateTime           @updatedAt @map("updated_at")
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+  @@map("store_settlement_verifications")
+}
+
+model SellerApplicationReview {
+  id            String @id @default(cuid())
+  applicationId String @map("application_id")
+  reviewerId    String @map("reviewer_id")
+
+  action         String
+  previousStatus SellerApplicationStatus? @map("previous_status")
+  newStatus      SellerApplicationStatus  @map("new_status")
+  note           String?
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  application SellerApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  reviewer    User              @relation("SellerApplicationReviewer", fields: [reviewerId], references: [id])
+
+  @@index([applicationId])
+  @@index([reviewerId])
+  @@index([createdAt])
+  @@map("seller_application_reviews")
 }

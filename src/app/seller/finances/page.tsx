@@ -31,11 +31,14 @@ interface Payout {
 }
 
 interface FinanceData {
+  sellerId: string;
+  storeId: string | null;
   grossSales: number;
   marketplaceFees: number;
   netBalance: number;
-  availableBalance: number;
-  totalPaidOut: number;
+  availableBalance: number | null;
+  totalPaidOut: number | null;
+  payoutScope: string;
   currency: string;
   records: Transaction[];
   pendingPayouts: Payout[];
@@ -187,7 +190,7 @@ export default function SellerFinancesPage() {
           onClick={() => setShowPayoutForm(!showPayoutForm)}
           className="px-4 py-2 bg-green-600 text-white rounded-lg font-medium hover:bg-green-700 transition shadow-sm"
         >
-          {showPayoutForm ? "Cancel" : "Request Payout"}
+         {showPayoutForm ? "Cancel" : "Request Seller Payout"}
         </button>
       </div>
 
@@ -227,8 +230,12 @@ export default function SellerFinancesPage() {
       {showPayoutForm && (
         <div className="bg-white rounded-xl border border-gray-200 p-6 shadow-sm">
           <h3 className="text-lg font-semibold text-gray-900 mb-4">
-            Request Payout
+            Request Seller Payout
           </h3>
+          <p className="text-sm text-gray-500 mb-4">
+  Withdrawals are processed from your consolidated seller account,
+  across all your stores.
+</p>
           <form onSubmit={handlePayoutRequest} className="space-y-4">
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-1">

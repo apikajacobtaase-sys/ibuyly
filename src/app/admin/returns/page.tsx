@@ -1,4 +1,4 @@
- "use client";
+"use client";
 
 import { useCallback, useEffect, useState } from "react";
 import { useSession } from "next-auth/react";
@@ -9,6 +9,9 @@ import {
   XCircle,
   Truck,
   Wallet,
+  AlertTriangle,
+  RotateCw,
+  Clock,
 } from "lucide-react";
 
 interface ReturnRequest {
@@ -55,8 +58,16 @@ const statuses = [
   "REFUNDED",
 ];
 
+type ReturnAction =
+  | "APPROVE"
+  | "REJECT"
+  | "RECEIVE"
+  | "REFUND"
+  | "RECONCILE";
+
 export default function AdminReturnsPage() {
   const { data: session, status: sessionStatus } = useSession();
+
   const [returns, setReturns] = useState<ReturnRequest[]>([]);
   const [filter, setFilter] = useState("ALL");
   const [loading, setLoading] = useState(true);
@@ -67,11 +78,18 @@ export default function AdminReturnsPage() {
 
     try {
       const query = filter === "ALL" ? "" : `?status=${filter}`;
-      const res = await fetch(`/api/admin/returns${query}`);
+
+      const res = await fetch(`/api/admin/returns${query}`, {
+        cache: "no-store",
+      });
+
       const data = await res.json();
 
-      if (res.ok) setReturns(data.returns || []);
-      else alert(data.error || "Unable to load returns.");
+      if (res.ok) {
+        setReturns(data.returns || []);
+      } else {
+        alert(data.error || "Unable to load returns.");
+      }
     } catch {
       alert("Unable to load return requests.");
     } finally {
@@ -80,55 +98,76 @@ export default function AdminReturnsPage() {
   }, [filter]);
 
   useEffect(() => {
-    if (session?.user?.role === "SUPER_ADMIN") fetchReturns();
+    if (session?.user?.role === "SUPER_ADMIN") {
+      fetchReturns();
+    }
   }, [session, fetchReturns]);
 
   const performAction = async (
     item: ReturnRequest,
-    action: "APPROVE" | "REJECT" | "RECEIVE" | "REFUND"
+    action: ReturnAction
   ) => {
-    const labels = {
+    const labels: Record<ReturnAction, string> = {
       APPROVE: "approve this return",
       REJECT: "reject this return",
       RECEIVE: "confirm that this item has physically been received",
       REFUND: "initiate a refund for this return",
+      RECONCILE: "reconcile this refund with Paystack",
     };
 
-    if (!window.confirm(`Are you sure you want to ${labels[action]}?`)) return;
+    if (!window.confirm(`Are you sure you want to ${labels[action]}?`)) {
+      return;
+    }
 
     const reviewNote =
-      action === "APPROVE" || action === "REJECT" || action === "RECEIVE"
+      action === "APPROVE" ||
+      action === "REJECT" ||
+      action === "RECEIVE"
         ? window.prompt("Review note (optional):") || ""
         : "";
 
     setBusyId(item.id);
 
     try {
-      const isRefund = action === "REFUND";
+      let url: string;
+      let method: string;
+      let requestBody: string | undefined;
 
-      const res = await fetch(
-        isRefund
-          ? `/api/admin/returns/${item.id}/refund`
-          : `/api/admin/returns/${item.id}`,
-        {
-          method: isRefund ? "POST" : "PATCH",
-          headers: { "Content-Type": "application/json" },
-          ...(isRefund
-            ? {}
-            : { body: JSON.stringify({ action, reviewNote }) }),
+      if (action === "REFUND") {
+        url = `/api/admin/returns/${item.id}/refund`;
+        method = "POST";
+      } else if (action === "RECONCILE") {
+        if (!item.refundOperation?.id) {
+          alert("Refund operation not found.");
+          return;
         }
-      );
+
+        url = `/api/admin/refunds/${item.refundOperation.id}/reconcile`;
+        method = "POST";
+      } else {
+        url = `/api/admin/returns/${item.id}`;
+        method = "PATCH";
+        requestBody = JSON.stringify({ action, reviewNote });
+      }
+
+      const res = await fetch(url, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        ...(requestBody ? { body: requestBody } : {}),
+      });
 
       const data = await res.json();
 
       if (!res.ok) {
-        alert(data.error || "Action failed.");
+        alert(data.error || data.message || "Action failed.");
       } else {
         alert(data.message || "Action completed.");
-        await fetchReturns();
       }
+
+      await fetchReturns();
     } catch {
       alert("Unable to complete the action.");
+      await fetchReturns();
     } finally {
       setBusyId(null);
     }
@@ -161,6 +200,18 @@ export default function AdminReturnsPage() {
     REFUNDED: "bg-green-100 text-green-800",
   };
 
+  const refundStatusStyle: Record<string, string> = {
+    PENDING: "bg-amber-100 text-amber-800",
+    PROCESSING: "bg-blue-100 text-blue-800",
+    SUCCEEDED: "bg-green-100 text-green-800",
+    FAILED: "bg-red-100 text-red-800",
+    REQUIRES_RECONCILIATION: "bg-orange-100 text-orange-800",
+  };
+
+  const isReconciliationRequired = (status: string) =>
+    status === "PROCESSING" ||
+    status === "REQUIRES_RECONCILIATION";
+
   return (
     <div className="space-y-6 p-4 sm:p-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -169,14 +220,15 @@ export default function AdminReturnsPage() {
             Returns Management
           </h1>
           <p className="mt-1 text-sm text-gray-500">
-            Review returned items and manage customer refunds.
+            Review returned items, manage refunds and reconcile Paystack
+            transactions.
           </p>
         </div>
 
         <button
           onClick={fetchReturns}
           disabled={loading}
-          className="flex items-center gap-2 rounded-lg border px-4 py-2 text-sm font-medium hover:bg-gray-50"
+          className="flex items-center gap-2 rounded-lg border px-4 py-2 text-sm font-medium hover:bg-gray-50 disabled:opacity-50"
         >
           <RefreshCw size={16} />
           Refresh
@@ -207,129 +259,198 @@ export default function AdminReturnsPage() {
         ) : returns.length === 0 ? (
           <div className="p-10 text-center">
             <PackageCheck className="mx-auto mb-3 text-gray-400" size={36} />
-            <p className="font-medium text-gray-700">No return requests found</p>
+            <p className="font-medium text-gray-700">
+              No return requests found
+            </p>
             <p className="mt-1 text-sm text-gray-500">
               Requests matching this filter will appear here.
             </p>
           </div>
         ) : (
           <div className="divide-y">
-            {returns.map((item) => (
-              <div key={item.id} className="space-y-4 p-4 sm:p-5">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <p className="font-semibold text-gray-900">
-                      {item.orderItem.title}
-                    </p>
-                    <p className="mt-1 text-xs text-gray-500">
-                      Return ID: {item.id}
-                    </p>
-                    <p className="text-xs text-gray-500">
-                      Order: {item.orderId}
-                    </p>
-                  </div>
+            {returns.map((item) => {
+              const refund = item.refundOperation;
+              const refundStatus = refund?.status;
+              const isBusy = busyId === item.id;
 
-                  <span
-                    className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                      statusStyle[item.status] || "bg-gray-100 text-gray-700"
-                    }`}
-                  >
-                    {item.status}
-                  </span>
-                </div>
+              return (
+                <div key={item.id} className="space-y-4 p-4 sm:p-5">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <p className="font-semibold text-gray-900">
+                        {item.orderItem.title}
+                      </p>
+                      <p className="mt-1 text-xs text-gray-500">
+                        Return ID: {item.id}
+                      </p>
+                      <p className="text-xs text-gray-500">
+                        Order: {item.orderId}
+                      </p>
+                    </div>
 
-                <div className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
-                  <div>
-                    <p className="text-gray-500">Customer</p>
-                    <p className="font-medium">{customerName(item)}</p>
-                    <p className="text-xs text-gray-500">
-                      {item.order.user.phone || item.order.user.email}
-                    </p>
-                  </div>
-
-                  <div>
-                    <p className="text-gray-500">Return reason</p>
-                    <p className="font-medium">
-                      {item.reason.replaceAll("_", " ")}
-                    </p>
-                  </div>
-
-                  <div>
-                    <p className="text-gray-500">Quantity</p>
-                    <p className="font-medium">
-                      {item.quantity} of {item.orderItem.quantity}
-                    </p>
-                  </div>
-
-                  <div>
-                    <p className="text-gray-500">Item price</p>
-                    <p className="font-medium">
-                      {formatMoney(item.orderItem.price)}
-                    </p>
-                  </div>
-                </div>
-
-                {item.reviewNote && (
-                  <div className="rounded-lg bg-gray-50 p-3 text-sm">
-                    <span className="font-medium">Review note: </span>
-                    {item.reviewNote}
-                  </div>
-                )}
-
-                {item.refundOperation && (
-                  <div className="rounded-lg bg-green-50 p-3 text-sm">
-                    <p className="font-medium text-green-800">
-                      Refund operation: {item.refundOperation.status}
-                    </p>
-                    <p className="text-green-700">
-                      {formatMoney(item.refundOperation.amount)}
-                    </p>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap gap-2 border-t pt-3">
-                  {item.status === "REQUESTED" && (
-                    <>
-                      <button
-                        disabled={busyId === item.id}
-                        onClick={() => performAction(item, "APPROVE")}
-                        className="flex items-center gap-2 rounded-lg bg-green-600 px-3 py-2 text-sm text-white disabled:opacity-50"
-                      >
-                        <CheckCircle size={15} /> Approve
-                      </button>
-
-                      <button
-                        disabled={busyId === item.id}
-                        onClick={() => performAction(item, "REJECT")}
-                        className="flex items-center gap-2 rounded-lg bg-red-600 px-3 py-2 text-sm text-white disabled:opacity-50"
-                      >
-                        <XCircle size={15} /> Reject
-                      </button>
-                    </>
-                  )}
-
-                  {item.status === "APPROVED" && (
-                    <button
-                      disabled={busyId === item.id}
-                      onClick={() => performAction(item, "RECEIVE")}
-                      className="flex items-center gap-2 rounded-lg bg-purple-600 px-3 py-2 text-sm text-white disabled:opacity-50"
+                    <span
+                      className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                        statusStyle[item.status] ||
+                        "bg-gray-100 text-gray-700"
+                      }`}
                     >
-                      <Truck size={15} /> Confirm Received
-                    </button>
+                      {item.status}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
+                    <div>
+                      <p className="text-gray-500">Customer</p>
+                      <p className="font-medium">{customerName(item)}</p>
+                      <p className="text-xs text-gray-500">
+                        {item.order.user.phone || item.order.user.email}
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="text-gray-500">Return reason</p>
+                      <p className="font-medium">
+                        {item.reason.replaceAll("_", " ")}
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="text-gray-500">Quantity</p>
+                      <p className="font-medium">
+                        {item.quantity} of {item.orderItem.quantity}
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="text-gray-500">Item price</p>
+                      <p className="font-medium">
+                        {formatMoney(item.orderItem.price)}
+                      </p>
+                    </div>
+                  </div>
+
+                  {item.reviewNote && (
+                    <div className="rounded-lg bg-gray-50 p-3 text-sm">
+                      <span className="font-medium">Review note: </span>
+                      {item.reviewNote}
+                    </div>
                   )}
 
-                  {item.status === "RECEIVED" && !item.refundOperationId && (
-                    <button
-                      disabled={busyId === item.id}
-                      onClick={() => performAction(item, "REFUND")}
-                      className="flex items-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-sm text-white disabled:opacity-50"
-                    >
-                      <Wallet size={15} /> Initiate Refund
-                    </button>
+                  {refund && (
+                    <div className="rounded-lg border bg-gray-50 p-3 text-sm">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="font-medium text-gray-800">
+                          Refund operation
+                        </p>
+
+                        <span
+                          className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                            refundStatusStyle[refund.status] ||
+                            "bg-gray-200 text-gray-700"
+                          }`}
+                        >
+                          {refund.status.replaceAll("_", " ")}
+                        </span>
+                      </div>
+
+                      <p className="mt-2 font-semibold">
+                        {formatMoney(refund.amount)}
+                      </p>
+
+                      {refund.status === "SUCCEEDED" && (
+                        <p className="mt-2 flex items-center gap-2 text-green-700">
+                          <CheckCircle size={15} />
+                          Refund successfully completed.
+                        </p>
+                      )}
+
+                      {refund.status === "FAILED" && (
+                        <p className="mt-2 flex items-center gap-2 text-red-700">
+                          <XCircle size={15} />
+                          Refund failed. Manual review is required before
+                          another refund can be initiated.
+                        </p>
+                      )}
+
+                      {isReconciliationRequired(refund.status) && (
+                        <p className="mt-2 flex items-center gap-2 text-orange-700">
+                          <AlertTriangle size={15} />
+                          Refund requires verification with Paystack.
+                        </p>
+                      )}
+
+                      {refund.status === "PENDING" && (
+                        <p className="mt-2 flex items-center gap-2 text-amber-700">
+                          <Clock size={15} />
+                          Refund submission is pending.
+                        </p>
+                      )}
+                    </div>
                   )}
+
+                  <div className="flex flex-wrap gap-2 border-t pt-3">
+                    {item.status === "REQUESTED" && (
+                      <>
+                        <button
+                          disabled={isBusy}
+                          onClick={() => performAction(item, "APPROVE")}
+                          className="flex items-center gap-2 rounded-lg bg-green-600 px-3 py-2 text-sm text-white disabled:opacity-50"
+                        >
+                          <CheckCircle size={15} />
+                          Approve
+                        </button>
+
+                        <button
+                          disabled={isBusy}
+                          onClick={() => performAction(item, "REJECT")}
+                          className="flex items-center gap-2 rounded-lg bg-red-600 px-3 py-2 text-sm text-white disabled:opacity-50"
+                        >
+                          <XCircle size={15} />
+                          Reject
+                        </button>
+                      </>
+                    )}
+
+                    {item.status === "APPROVED" && (
+                      <button
+                        disabled={isBusy}
+                        onClick={() => performAction(item, "RECEIVE")}
+                        className="flex items-center gap-2 rounded-lg bg-purple-600 px-3 py-2 text-sm text-white disabled:opacity-50"
+                      >
+                        <Truck size={15} />
+                        Confirm Received
+                      </button>
+                    )}
+
+                    {item.status === "RECEIVED" && !refund && (
+                      <button
+                        disabled={isBusy}
+                        onClick={() => performAction(item, "REFUND")}
+                        className="flex items-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-sm text-white disabled:opacity-50"
+                      >
+                        <Wallet size={15} />
+                        Initiate Refund
+                      </button>
+                    )}
+
+                    {refundStatus &&
+                      isReconciliationRequired(refundStatus) && (
+                        <button
+                          disabled={isBusy}
+                          onClick={() => performAction(item, "RECONCILE")}
+                          className="flex items-center gap-2 rounded-lg bg-orange-600 px-3 py-2 text-sm text-white disabled:opacity-50"
+                        >
+                          <RotateCw
+                            size={15}
+                            className={isBusy ? "animate-spin" : ""}
+                          />
+                          {isBusy ? "Reconciling..." : "Reconcile Refund"}
+                        </button>
+                      )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

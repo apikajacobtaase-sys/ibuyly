@@ -21,7 +21,9 @@ interface Product {
   discountPercent?: number;
   imageUrl?: string | null;
   sellerId?: string;
-  sellerName?: string;
+sellerName?: string;
+sellerLogoUrl?: string | null;
+storeId?: string | null;
   stockQuantity: number;
   inStock: boolean;
   bestVariantId?: string;
@@ -232,10 +234,16 @@ const loadMoreProducts = async () => {
         setProducts(data.products || []);
       } else {
         setProducts((prev) => {
-          const existingIds = new Set(prev.map((p) => p.id));
-          const uniqueNew = (data.products || []).filter((p: Product) => !existingIds.has(p.id));
-          return [...prev, ...uniqueNew];
-        });
+  const existingIds = new Set(
+    prev.map((p) => p.bestOfferId ?? p.id)
+  );
+
+  const uniqueNew = (data.products || []).filter(
+    (p: Product) => !existingIds.has(p.bestOfferId ?? p.id)
+  );
+
+  return [...prev, ...uniqueNew];
+});
       }
 
       setHasMore(data.hasMore || false);
@@ -513,7 +521,7 @@ const loadMoreProducts = async () => {
 
                 return (
                   <div
-                    key={product.id}
+                    key={product.bestOfferId ?? product.id}
                     ref={isLast ? lastProductRef : null}
                     className="product-card min-w-0 bg-white rounded-lg p-2 sm:p-3 shadow-sm hover:shadow-md transition group relative flex flex-col"
                   >
@@ -618,6 +626,26 @@ const loadMoreProducts = async () => {
                           )}
                         </div>
                       </div>
+                      <div className="flex items-center gap-2 mt-1 min-w-0">
+  {product.sellerLogoUrl ? (
+    <Image
+      src={product.sellerLogoUrl}
+      alt={product.sellerName || "Store"}
+      width={22}
+      height={22}
+      unoptimized
+      className="h-5 w-5 rounded-full object-cover"
+    />
+  ) : (
+    <div className="h-5 w-5 rounded-full bg-gray-200 flex items-center justify-center text-[9px] font-bold text-gray-600">
+      {(product.sellerName || "S").charAt(0).toUpperCase()}
+    </div>
+  )}
+
+  <span className="text-[11px] text-gray-500 truncate">
+    {product.sellerName || "iBUY Marketplace"}
+  </span>
+</div>
                     </Link>
 
                     {cartQuantity > 0 ? (

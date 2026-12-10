@@ -3,6 +3,7 @@ import { getServerSession } from "next-auth";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { authOptions } from "@/lib/auth";
+
 import {
   hasBudgetMatchingOffer,
   isWithinBudget,
@@ -11,8 +12,22 @@ import {
 } from "@/lib/concierge-ranking";
 
 import { generateConciergeResponse } from "@/lib/concierge-ai";
+import { discoverProducts } from "@/lib/product-discovery";
 
 export const dynamic = "force-dynamic";
+
+const eligibleOfferWhere = {
+  status: "ACTIVE" as const,
+  stockQuantity: { gt: 0 },
+  store: {
+    isActive: true,
+    approvalStatus: "APPROVED" as const,
+    seller: {
+      isActive: true,
+      verificationStatus: "VERIFIED" as const,
+    },
+  },
+};
 
 const RequestSchema = z.object({
   message: z.string().trim().min(1).max(1000),
@@ -118,6 +133,7 @@ function scoreProduct(
     description: string;
     category: { name: string };
     semanticTags: unknown;
+    attributes: unknown;
   },
   keywords: string[],
   preferredCategories: Set<string>,
@@ -134,12 +150,19 @@ function scoreProduct(
       ? JSON.stringify(product.semanticTags).toLowerCase()
       : "";
 
+  const attributes =
+    product.attributes !== null &&
+    product.attributes !== undefined
+      ? JSON.stringify(product.attributes).toLowerCase()
+      : "";
+
   let score = 0;
 
   for (const keyword of keywords) {
     if (title.includes(keyword)) score += 12;
     if (category.includes(keyword)) score += 9;
     if (tags.includes(keyword)) score += 7;
+    if (attributes.includes(keyword)) score += 6;
     if (description.includes(keyword)) score += 3;
   }
 
@@ -172,7 +195,7 @@ export async function POST(req: Request) {
       );
     }
 
-    // Preserve the recent shopping conversation.
+    // Preserve recent shopping context.
     const previousUserMessages = conversationHistory
       .filter((item) => item.role === "user")
       .slice(-4)
@@ -183,8 +206,10 @@ export async function POST(req: Request) {
       message,
     ].join(" ");
 
-const budget = resolveBudget(message, previousUserMessages);
-
+    const budget = resolveBudget(
+      message,
+      previousUserMessages
+    );
 
     const keywords = expandKeywords(
       extractKeywords(contextualMessage)
@@ -198,7 +223,7 @@ const budget = resolveBudget(message, previousUserMessages);
       originalMessage: message,
     };
 
-    // Retrieve the customer's actual shopping interests.
+    // Retrieve actual customer shopping interests.
     const [wishlistItems, deliveredOrders, categories] =
       await Promise.all([
         db.wishlist.findMany({
@@ -240,14 +265,21 @@ const budget = resolveBudget(message, previousUserMessages);
 
     for (const item of wishlistItems) {
       const id = item.product.categoryId;
-      categoryScores.set(id, (categoryScores.get(id) ?? 0) + 3);
+
+      categoryScores.set(
+        id,
+        (categoryScores.get(id) ?? 0) + 3
+      );
     }
 
     for (const order of deliveredOrders) {
       for (const item of order.items) {
         const id = item.variant.product.categoryId;
 
-        categoryScores.set(id, (categoryScores.get(id) ?? 0) + 5);
+        categoryScores.set(
+          id,
+          (categoryScores.get(id) ?? 0) + 5
+        );
       }
     }
 
@@ -257,13 +289,14 @@ const budget = resolveBudget(message, previousUserMessages);
         .map(([id]) => id)
     );
 
-    // Infer the most relevant catalogue category.
+    // Infer a relevant category from the conversation.
     const normalizedMessage = contextualMessage.toLowerCase();
 
     const matchedCategory = categories
       .map((category) => ({
         ...category,
-        score: category.name.toLowerCase()
+        score: category.name
+          .toLowerCase()
           .split(/\s+/)
           .filter((word) => normalizedMessage.includes(word))
           .length,
@@ -275,542 +308,651 @@ const budget = resolveBudget(message, previousUserMessages);
       intent.category = matchedCategory.name;
     }
 
-    // Retrieve real products with all available active offers.
-    const products = await db.product.findMany({
-      where: {
-  status: "ACTIVE",
-  variants: {
-          some: {
-            isActive: true,
-          sellerOffers: {
-  some: {
-    status: "ACTIVE",
-    stockQuantity: { gt: 0 },
-    seller: {
-      isActive: true,
-    },
-  },
-},
-          },
-        },
-      },
+    // --------------------------------------------------
+    // SHARED PRODUCT DISCOVERY ENGINE
+    // --------------------------------------------------
 
-      include: {
-        variants: {
-          where: {
-            isActive: true,
-            sellerOffers: {
-              some: {
-                status: "ACTIVE",
-                stockQuantity: { gt: 0 },
-                seller: {
-  isActive: true,
-},
+    const discoveryResult = await discoverProducts({
+      query: keywords.join(" "),
+      limit: 100,
+    });
+
+    // Multiple stores may return the same product.
+    // Deduplicate product IDs.
+    const discoveredProductIds = [
+      ...new Set(
+        discoveryResult.products.map((product) => product.id)
+      ),
+    ];
+
+    // Retrieve complete product information only for
+    // discovered products that have eligible seller offers.
+    const products =
+      discoveredProductIds.length > 0
+        ? await db.product.findMany({
+            where: {
+              id: { in: discoveredProductIds },
+              status: "ACTIVE",
+
+              variants: {
+                some: {
+                  isActive: true,
+                  sellerOffers: {
+                    some: eligibleOfferWhere,
+                  },
+                },
               },
             },
-          },
-          include: {
-           sellerOffers: {
-  where: {
-    status: "ACTIVE",
-    stockQuantity: { gt: 0 },
-    seller: {
-      isActive: true,
-    },
-  },
-  orderBy: { price: "asc" },
-  include: {
-    seller: {
-      select: {
-        id: true,
-        businessName: true,
-        trustMetric: {
-          select: {
-            overallTrustScore: true,
-            fulfillmentRate: true,
-            averageRating: true,
-            returnRate: true,
-            totalOrders: true,
-          },
-        },
-      },
-    },
-  },
-},
-          },
-        },
 
-        images: {
-          orderBy: { sortOrder: "asc" },
-        },
+            include: {
+              variants: {
+                where: {
+                  isActive: true,
+                  sellerOffers: {
+                    some: eligibleOfferWhere,
+                  },
+                },
 
-        category: {
-          select: {
-            name: true,
-          },
-        },
-        reviews: {
-  select: {
-    rating: true,
-    isVerified: true,
-  },
-},
+                include: {
+                  sellerOffers: {
+                    where: eligibleOfferWhere,
 
-      },
-      take: 300,
-      orderBy: { createdAt: "desc" },
-    });
+                    orderBy: { price: "asc" },
 
-    // Rank products using relevance and customer preferences.
-    // Intelligent weighted product recommendation engine.
-const candidates = products
-  .map((product) => {
-    const availableOffers = product.variants.flatMap((variant) =>
-      variant.sellerOffers.map((offer) => ({
-        variant,
-        offer,
-      }))
+                    include: {
+                      seller: {
+                        select: {
+                          id: true,
+                          businessName: true,
+                          trustMetric: {
+                            select: {
+                              overallTrustScore: true,
+                              fulfillmentRate: true,
+                              averageRating: true,
+                              returnRate: true,
+                              totalOrders: true,
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+
+              images: {
+                orderBy: { sortOrder: "asc" },
+              },
+
+              category: {
+                select: {
+                  name: true,
+                },
+              },
+
+              reviews: {
+                select: {
+                  rating: true,
+                  isVerified: true,
+                },
+              },
+            },
+
+            take: 100,
+          })
+        : [];
+
+    // Preserve discovery ordering after retrieving
+    // complete Prisma product records.
+    const discoveryOrder = new Map(
+      discoveredProductIds.map((id, index) => [
+        id,
+        index,
+      ])
     );
 
-    if (availableOffers.length === 0) return null;
-
-    const relevance = scoreProduct(
-      product,
-      keywords,
-      preferredCategories,
-      product.categoryId
+    products.sort(
+      (a, b) =>
+        (discoveryOrder.get(a.id) ?? Infinity) -
+        (discoveryOrder.get(b.id) ?? Infinity)
     );
 
-    // Bayesian review scoring prevents a single review
-    // from disproportionately influencing recommendations.
-    let weightedRatingSum = 0;
-    let reviewWeight = 0;
-    let verifiedReviewCount = 0;
+    // --------------------------------------------------
+    // OFFER AND PRODUCT RANKING
+    // --------------------------------------------------
 
-    for (const review of product.reviews) {
-      const weight = review.isVerified ? 1 : 0.5;
+    const candidates = products
+      .map((product) => {
+        const availableOffers = product.variants.flatMap(
+          (variant) =>
+            variant.sellerOffers.map((offer) => ({
+              variant,
+              offer,
+            }))
+        );
 
-      weightedRatingSum += review.rating * weight;
-      reviewWeight += weight;
+        if (availableOffers.length === 0) {
+          return null;
+        }
 
-      if (review.isVerified) verifiedReviewCount++;
-    }
+        const relevance = scoreProduct(
+          product,
+          keywords,
+          preferredCategories,
+          product.categoryId
+        );
 
-    const priorRating = 3.8;
-    const priorWeight = 5;
+        // Bayesian review scoring.
+        let weightedRatingSum = 0;
+        let reviewWeight = 0;
+        let verifiedReviewCount = 0;
 
-    const averageRating =
-      (weightedRatingSum + priorRating * priorWeight) /
-      (reviewWeight + priorWeight);
+        for (const review of product.reviews) {
+          const weight = review.isVerified ? 1 : 0.5;
 
-    const ratingScore = (averageRating / 5) * 100;
+          weightedRatingSum += review.rating * weight;
+          reviewWeight += weight;
 
-    // Evaluate seller reliability for every available offer.
-    const evaluatedOffers = availableOffers.map(({ variant, offer }) => {
-      const trust = offer.seller.trustMetric;
+          if (review.isVerified) {
+            verifiedReviewCount++;
+          }
+        }
 
-      const sellerTrust = trust
-        ? Number(trust.overallTrustScore)
-        : 50;
+        const priorRating = 3.8;
+        const priorWeight = 5;
 
-      const fulfillmentRate = trust
-        ? Number(trust.fulfillmentRate)
-        : 50;
+        const averageRating =
+          (weightedRatingSum + priorRating * priorWeight) /
+          (reviewWeight + priorWeight);
 
-      const returnRate = trust
-        ? Number(trust.returnRate)
-        : 0;
+        const ratingScore = (averageRating / 5) * 100;
 
-      const normalizedTrust = Math.max(
-        0,
-        Math.min(100, sellerTrust)
+        // Evaluate every available seller offer.
+        const evaluatedOffers = availableOffers.map(
+          ({ variant, offer }) => {
+            const trust = offer.seller.trustMetric;
+
+            const sellerTrust = trust
+              ? Number(trust.overallTrustScore)
+              : 50;
+
+            const fulfillmentRate = trust
+              ? Number(trust.fulfillmentRate)
+              : 50;
+
+            const returnRate = trust
+              ? Number(trust.returnRate)
+              : 0;
+
+            const normalizedTrust = Math.max(
+              0,
+              Math.min(100, sellerTrust)
+            );
+
+            const normalizedFulfillment = Math.max(
+              0,
+              Math.min(100, fulfillmentRate)
+            );
+
+            const normalizedReturnRate = Math.max(
+              0,
+              Math.min(100, returnRate)
+            );
+
+            const trustScore = normalizedTrust;
+            const fulfillmentScore = normalizedFulfillment;
+
+            const price = Number(offer.price);
+
+            let budgetScore = 65;
+
+            const hasMinPrice =
+              intent.minPrice !== null &&
+              intent.minPrice > 0;
+
+            const hasMaxPrice =
+              intent.maxPrice !== null &&
+              intent.maxPrice > 0;
+
+            if (hasMinPrice && hasMaxPrice) {
+              if (
+                price >= intent.minPrice! &&
+                price <= intent.maxPrice!
+              ) {
+                budgetScore = 100;
+              } else {
+                const distance =
+                  price < intent.minPrice!
+                    ? intent.minPrice! - price
+                    : price - intent.maxPrice!;
+
+                const range =
+                  intent.maxPrice! - intent.minPrice!;
+
+                budgetScore = Math.max(
+                  0,
+                  100 -
+                    (distance / Math.max(range, 1)) * 100
+                );
+              }
+            } else if (hasMaxPrice) {
+              const ratio = price / intent.maxPrice!;
+
+              budgetScore =
+                ratio <= 1
+                  ? 100 - ratio * 25
+                  : Math.max(
+                      0,
+                      75 - (ratio - 1) * 150
+                    );
+            } else if (hasMinPrice) {
+              budgetScore =
+                price >= intent.minPrice!
+                  ? 100
+                  : Math.max(
+                      0,
+                      (price / intent.minPrice!) * 100
+                    );
+            }
+
+            const offerScore =
+              trustScore * 0.65 +
+              fulfillmentScore * 0.20 +
+              budgetScore * 0.15;
+
+            return {
+              variant,
+              offer,
+              price,
+              trustScore,
+              fulfillmentScore,
+              returnRate: normalizedReturnRate,
+              budgetScore,
+              offerScore,
+            };
+          }
+        );
+
+        const prioritizedOffers = prioritizeOffers(
+          evaluatedOffers,
+          intent
+        );
+
+        const bestOffer = prioritizedOffers[0];
+
+        return {
+          product,
+          availableOffers: prioritizedOffers,
+          relevance,
+          ratingScore,
+          averageRating,
+          reviewCount: product.reviews.length,
+          verifiedReviewCount,
+          sellerTrustScore: bestOffer.trustScore,
+          fulfillmentScore: bestOffer.fulfillmentScore,
+          budgetScore: bestOffer.budgetScore,
+          aiQualityScore: Math.max(
+            0,
+            Math.min(
+              100,
+              Number(product.aiQualityScore ?? 0)
+            )
+          ),
+        };
+      })
+      .filter(
+        (item): item is NonNullable<typeof item> =>
+          item !== null
       );
 
-      const normalizedFulfillment = Math.max(
-        0,
-        Math.min(100, fulfillmentRate)
-      );
+    // Prefer products with offers inside the requested budget.
+    // Preserve alternatives when no products satisfy it.
+    const hasBudgetConstraint =
+      intent.minPrice !== null ||
+      intent.maxPrice !== null;
 
-      const normalizedReturnRate = Math.max(
-        0,
-        Math.min(100, returnRate)
-      );
-
-      const trustScore = normalizedTrust;
-
-      const fulfillmentScore = normalizedFulfillment;
-
-      const price = Number(offer.price);
-
-      // Budget fit rewards affordability without automatically
-      // treating the cheapest product as the best product.
-      let budgetScore = 65;
-
-const hasMinPrice =
-  intent.minPrice !== null && intent.minPrice > 0;
-
-const hasMaxPrice =
-  intent.maxPrice !== null && intent.maxPrice > 0;
-
-if (hasMinPrice && hasMaxPrice) {
-  if (price >= intent.minPrice! && price <= intent.maxPrice!) {
-    budgetScore = 100;
-  } else {
-    const distance =
-      price < intent.minPrice!
-        ? intent.minPrice! - price
-        : price - intent.maxPrice!;
-
-    const range = intent.maxPrice! - intent.minPrice!;
-
-    budgetScore = Math.max(
-      0,
-      100 - (distance / Math.max(range, 1)) * 100
-    );
-  }
-} else if (hasMaxPrice) {
-  const ratio = price / intent.maxPrice!;
-
-  budgetScore =
-    ratio <= 1
-      ? 100 - ratio * 25
-      : Math.max(0, 75 - (ratio - 1) * 150);
-} else if (hasMinPrice) {
-  budgetScore =
-    price >= intent.minPrice!
-      ? 100
-      : Math.max(0, (price / intent.minPrice!) * 100);
-}
-      // Prefer reliable sellers while considering affordability.
-      const offerScore =
-        trustScore * 0.65 +
-        fulfillmentScore * 0.20 +
-        budgetScore * 0.15;
-
-      return {
-        variant,
-        offer,
-        price,
-        trustScore,
-        fulfillmentScore,
-        returnRate: normalizedReturnRate,
-        budgetScore,
-        offerScore,
-      };
-    });
-
-  const prioritizedOffers = prioritizeOffers(evaluatedOffers, intent);
-
-const bestOffer = prioritizedOffers[0];
-    const sellerTrustScore = bestOffer.trustScore;
-    const fulfillmentScore = bestOffer.fulfillmentScore;
-    const budgetScore = bestOffer.budgetScore;
-
-    const aiQualityScore = Math.max(
-      0,
-      Math.min(100, Number(product.aiQualityScore ?? 0))
+    const budgetMatchedCandidates = candidates.filter(
+      (item) =>
+        hasBudgetMatchingOffer(
+          item.availableOffers,
+          intent
+        )
     );
 
-    return {
-      product,
-      availableOffers: prioritizedOffers,
-      relevance,
-      ratingScore,
-      averageRating,
-      reviewCount: product.reviews.length,
-      verifiedReviewCount,
-      sellerTrustScore,
-      fulfillmentScore,
-      budgetScore,
-      aiQualityScore,
-    };
-  })
-  .filter((item): item is NonNullable<typeof item> => item !== null);
-  const hasBudgetConstraint =
-  intent.minPrice !== null || intent.maxPrice !== null;
+    const recommendationCandidates =
+      hasBudgetConstraint &&
+      budgetMatchedCandidates.length > 0
+        ? budgetMatchedCandidates
+        : candidates;
 
-const budgetMatchedCandidates = candidates.filter((item) =>
-  hasBudgetMatchingOffer(item.availableOffers, intent)
-);
+    // --------------------------------------------------
+    // FINAL RECOMMENDATION SCORING
+    // --------------------------------------------------
 
-// Prefer products that satisfy the budget.
-// If none match, retain alternatives rather than returning nothing.
-const recommendationCandidates =
-  hasBudgetConstraint && budgetMatchedCandidates.length > 0
-    ? budgetMatchedCandidates
-    : candidates;
-
-// Normalize relevance across retrieved products.
-const maxRelevance = Math.max(
-  1,
-  ...recommendationCandidates.map((item) => item.relevance)
-);
-
-const rankedProducts = recommendationCandidates
-  .map((item) => {
-    const relevanceScore =
-      (item.relevance / maxRelevance) * 100;
-
-    const finalScore =
-      relevanceScore * 0.30 +
-      item.ratingScore * 0.20 +
-      item.sellerTrustScore * 0.20 +
-      item.budgetScore * 0.15 +
-      item.fulfillmentScore * 0.10 +
-      item.aiQualityScore * 0.05;
-
-    return {
-      ...item,
-      relevanceScore,
-      finalScore,
-    };
-  })
-  .sort((a, b) => b.finalScore - a.finalScore)
-  .slice(0, 15);
-
-// Prepare products for Gemini and the frontend.
-const formattedProducts = rankedProducts.map((item) => {
-  const product = item.product;
-  const matchingOffers = item.availableOffers.filter(({ price }) =>
-  isWithinBudget(price, intent)
-);
-
-const offersToFormat =
-  matchingOffers.length > 0
-    ? matchingOffers
-    : item.availableOffers;
-
-  const variantOffers = offersToFormat.map(
-  ({ variant, offer }) => {
-    const trust = offer.seller.trustMetric;
-
-    return {
-      id: variant.id,
-      variantId: variant.id,
-      offerId: offer.id,
-      sellerId: offer.seller.id,
-      price: Number(offer.price),
-      stockQuantity: offer.stockQuantity,
-      sellerName:
-        offer.seller.businessName || "Independent Seller",
-      condition: offer.condition,
-      attributes: variant.attributes,
-
-      sellerTrustScore: trust
-        ? Number(trust.overallTrustScore)
-        : null,
-
-      sellerRating: trust
-        ? Number(trust.averageRating)
-        : null,
-
-      fulfillmentRate: trust
-        ? Number(trust.fulfillmentRate)
-        : null,
-
-      returnRate: trust
-        ? Number(trust.returnRate)
-        : null,
-
-      totalOrders: trust?.totalOrders ?? 0,
-    };
-  }
-);
-
-  const best = variantOffers[0];
-
-  return {
-    id: product.id,
-    productId: product.id,
-    title: product.title,
-    slug: product.slug,
-    description: product.description,
-    categoryName: product.category.name,
-
-    imageUrl:
-      product.images.find((image) => image.isPrimary)?.url ??
-      product.images[0]?.url ??
-      null,
-
-    variantId: best.variantId,
-    offerId: best.offerId,
-    sellerId: best.sellerId,
-    price: best.price,
-    stockQuantity: best.stockQuantity,
-    sellerName: best.sellerName,
-
-    variants: variantOffers,
-    images: product.images,
-
-    // Product intelligence and trust signals.
-    averageRating: Number(item.averageRating.toFixed(2)),
-    reviewCount: item.reviewCount,
-    verifiedReviewCount: item.verifiedReviewCount,
-    sellerTrustScore: item.sellerTrustScore,
-    fulfillmentRate: item.fulfillmentScore,
-    budgetFitScore: Number(item.budgetScore.toFixed(2)),
-    aiQualityScore: item.aiQualityScore,
-
-    recommendationScore: Number(item.finalScore.toFixed(2)),
-
-    recommendationReason:
-      item.relevance > 0
-        ? "Matches your shopping requirements and recommendation criteria."
-        : "Recommended based on product quality, customer feedback and seller reliability.",
-  };
-});
-// Generate an intelligent conversational response using Gemini.
-let reply: string;
-let recommendedProducts = formattedProducts;
-let engine = "iBUY_HYBRID_SEARCH";
-let isFallback = false;
-
-try {
-  const aiResult = await generateConciergeResponse({
-    message,
-    history: conversationHistory,
-    products: formattedProducts,
-  });
-
-  // Only allow Gemini to recommend products actually retrieved
-  // from the iBUY catalogue.
-  const validProductIds = new Set(
-    formattedProducts.map((product) => product.id)
-  );
-
- const selectedIds = [
-  ...new Set(
-    aiResult.productIds.filter(
-      (id): id is string => typeof id === "string"
-    )
-  ),
-].filter((id) => validProductIds.has(id));
-
- const aiSelectedProducts = selectedIds
-  .map((id) =>
-    formattedProducts.find((product) => product.id === id)
-  )
-  .filter(
-    (product): product is (typeof formattedProducts)[number] =>
-      product !== undefined
-  );
-
-// Gemini enhances recommendations but never controls availability.
-recommendedProducts =
-  aiSelectedProducts.length > 0
-    ? aiSelectedProducts
-    : formattedProducts.slice(0, 10);
-    
-
-  reply = aiResult.reply;
-  engine = "GEMINI_HYBRID_SEARCH";
-} catch (aiError) {
-  // Keep the shopping concierge functional if Gemini is unavailable.
-  console.error("Concierge AI error:", aiError);
-
-  isFallback = true;
-
-  if (formattedProducts.length > 0) {
-    const budgetText =
-      intent.maxPrice !== null
-        ? ` within your GH₵${intent.maxPrice} budget`
-        : "";
-
-    reply =
-      `I found ${formattedProducts.length} product options${budgetText}. ` +
-      "I've ranked them by relevance, available offers and your shopping interests.";
-  } else {
-    reply =
-      "I couldn't find matching products with available stock and offers. " +
-      "Try adjusting your budget or describing what you need differently.";
-  }
-}
-
-// Record verified Concierge interactions.
-// Analytics failures must never interrupt shopping.
-try {
-  const interactionEvents: {
-    eventType: string;
-    userId: string;
-    productId: string;
-    sellerId: string;
-    categoryId: string;
-  }[] = [];
-
-  const isComparison = detectComparisonIntent(message);
-  const isPurchaseIntent = detectPurchaseIntent(message);
-
-  for (const product of recommendedProducts) {
-    const rankedProduct = rankedProducts.find(
-      (item) => item.product.id === product.id
+    const maxRelevance = Math.max(
+      1,
+      ...recommendationCandidates.map(
+        (item) => item.relevance
+      )
     );
 
-    if (!rankedProduct) continue;
+    const rankedProducts = recommendationCandidates
+      .map((item) => {
+        const relevanceScore =
+          (item.relevance / maxRelevance) * 100;
 
-    const categoryId = rankedProduct.product.categoryId;
+        const finalScore =
+          relevanceScore * 0.30 +
+          item.ratingScore * 0.20 +
+          item.sellerTrustScore * 0.20 +
+          item.budgetScore * 0.15 +
+          item.fulfillmentScore * 0.10 +
+          item.aiQualityScore * 0.05;
 
-    for (const offer of product.variants) {
-      const baseEvent = {
-        userId: session.user.id,
-        productId: product.id,
-        sellerId: offer.sellerId,
-        categoryId,
-      };
+        return {
+          ...item,
+          relevanceScore,
+          finalScore,
+        };
+      })
+      .sort(
+        (a, b) => b.finalScore - a.finalScore
+      )
+      .slice(0, 15);
 
-      // The offer was actually presented to the customer.
-      interactionEvents.push({
-        ...baseEvent,
-        eventType: "RECOMMENDATION",
+    // --------------------------------------------------
+    // FORMAT PRODUCTS FOR GEMINI AND THE FRONTEND
+    // --------------------------------------------------
+
+    const formattedProducts = rankedProducts.map(
+      (item) => {
+        const product = item.product;
+
+        const matchingOffers =
+          item.availableOffers.filter(({ price }) =>
+            isWithinBudget(price, intent)
+          );
+
+        const offersToFormat =
+          matchingOffers.length > 0
+            ? matchingOffers
+            : item.availableOffers;
+
+        const variantOffers = offersToFormat.map(
+          ({ variant, offer }) => {
+            const trust = offer.seller.trustMetric;
+
+            return {
+              id: variant.id,
+              variantId: variant.id,
+              offerId: offer.id,
+              sellerId: offer.seller.id,
+              price: Number(offer.price),
+              stockQuantity: offer.stockQuantity,
+
+              sellerName:
+                offer.seller.businessName ||
+                "Independent Seller",
+
+              condition: offer.condition,
+              attributes: variant.attributes,
+
+              sellerTrustScore: trust
+                ? Number(trust.overallTrustScore)
+                : null,
+
+              sellerRating: trust
+                ? Number(trust.averageRating)
+                : null,
+
+              fulfillmentRate: trust
+                ? Number(trust.fulfillmentRate)
+                : null,
+
+              returnRate: trust
+                ? Number(trust.returnRate)
+                : null,
+
+              totalOrders: trust?.totalOrders ?? 0,
+            };
+          }
+        );
+
+        const best = variantOffers[0];
+
+        return {
+          id: product.id,
+          productId: product.id,
+          title: product.title,
+          slug: product.slug,
+          description: product.description,
+          categoryName: product.category.name,
+
+          semanticTags: product.semanticTags,
+          attributes: product.attributes,
+
+          imageUrl:
+            product.images.find(
+              (image) => image.isPrimary
+            )?.url ??
+            product.images[0]?.url ??
+            null,
+
+          variantId: best.variantId,
+          offerId: best.offerId,
+          sellerId: best.sellerId,
+          price: best.price,
+          stockQuantity: best.stockQuantity,
+          sellerName: best.sellerName,
+
+          variants: variantOffers,
+          images: product.images,
+
+          averageRating: Number(
+            item.averageRating.toFixed(2)
+          ),
+
+          reviewCount: item.reviewCount,
+          verifiedReviewCount: item.verifiedReviewCount,
+
+          sellerTrustScore: item.sellerTrustScore,
+          fulfillmentRate: item.fulfillmentScore,
+
+          budgetFitScore: Number(
+            item.budgetScore.toFixed(2)
+          ),
+
+          aiQualityScore: item.aiQualityScore,
+
+          recommendationScore: Number(
+            item.finalScore.toFixed(2)
+          ),
+
+          recommendationReason:
+            item.relevance > 0
+              ? "Matches your shopping requirements and recommendation criteria."
+              : "Recommended based on product quality, customer feedback and seller reliability.",
+        };
+      }
+    );
+
+    // --------------------------------------------------
+    // GEMINI CONVERSATIONAL RESPONSE
+    // --------------------------------------------------
+
+    let reply: string;
+    let recommendedProducts = formattedProducts;
+    let engine = "iBUY_SHARED_DISCOVERY";
+    let isFallback = false;
+
+    try {
+      const aiResult = await generateConciergeResponse({
+        message,
+        history: conversationHistory,
+        products: formattedProducts,
       });
 
-      // Only record comparisons when the customer explicitly
-      // requested a comparison.
-      if (isComparison && product.variants.length > 1) {
-        interactionEvents.push({
-          ...baseEvent,
-          eventType: "PRODUCT_COMPARISON",
-        });
-      }
+      // Gemini can select only products retrieved
+      // from the actual iBUY catalogue.
+      const validProductIds = new Set(
+        formattedProducts.map(
+          (product) => product.id
+        )
+      );
 
-      // Record explicit buying signals, not ordinary browsing.
-      if (isPurchaseIntent) {
-        interactionEvents.push({
-          ...baseEvent,
-          eventType: "PURCHASE_INTENT",
-        });
+      const selectedIds = [
+        ...new Set(
+          (aiResult.productIds ?? []).filter(
+            (id): id is string =>
+              typeof id === "string"
+          )
+        ),
+      ].filter((id) => validProductIds.has(id));
+
+      const aiSelectedProducts = selectedIds
+        .map((id) =>
+          formattedProducts.find(
+            (product) => product.id === id
+          )
+        )
+        .filter(
+          (
+            product
+          ): product is (typeof formattedProducts)[number] =>
+            product !== undefined
+        );
+
+      recommendedProducts =
+        aiSelectedProducts.length > 0
+          ? aiSelectedProducts
+          : formattedProducts.slice(0, 10);
+
+      reply = aiResult.reply;
+      engine = "GEMINI_SHARED_DISCOVERY";
+    } catch (aiError) {
+      console.error("Concierge AI error:", aiError);
+
+      isFallback = true;
+
+      if (formattedProducts.length > 0) {
+        const budgetText =
+          intent.maxPrice !== null
+            ? ` within your GH₵${intent.maxPrice} budget`
+            : "";
+
+        reply =
+          `I found ${formattedProducts.length} product options${budgetText}. ` +
+          "I've ranked them by relevance, available offers and your shopping interests.";
+      } else {
+        reply =
+          "I couldn't find matching products with available stock and offers. " +
+          "Try adjusting your budget or describing what you need differently.";
       }
     }
-  }
 
-  if (interactionEvents.length > 0) {
-    await db.conciergeInteraction.createMany({
-      data: interactionEvents,
+    // --------------------------------------------------
+    // CONCIERGE ANALYTICS
+    // --------------------------------------------------
+
+    // Analytics failures must never interrupt shopping.
+    try {
+      const interactionEvents: {
+        eventType: string;
+        userId: string;
+        productId: string;
+        sellerId: string;
+        categoryId: string;
+      }[] = [];
+
+      const isComparison =
+        detectComparisonIntent(message);
+
+      const isPurchaseIntent =
+        detectPurchaseIntent(message);
+
+      for (const product of recommendedProducts) {
+        const rankedProduct = rankedProducts.find(
+          (item) =>
+            item.product.id === product.id
+        );
+
+        if (!rankedProduct) continue;
+
+        const categoryId =
+          rankedProduct.product.categoryId;
+
+        for (const offer of product.variants) {
+          const baseEvent = {
+            userId: session.user.id,
+            productId: product.id,
+            sellerId: offer.sellerId,
+            categoryId,
+          };
+
+          interactionEvents.push({
+            ...baseEvent,
+            eventType: "RECOMMENDATION",
+          });
+
+          if (
+            isComparison &&
+            product.variants.length > 1
+          ) {
+            interactionEvents.push({
+              ...baseEvent,
+              eventType: "PRODUCT_COMPARISON",
+            });
+          }
+
+          if (isPurchaseIntent) {
+            interactionEvents.push({
+              ...baseEvent,
+              eventType: "PURCHASE_INTENT",
+            });
+          }
+        }
+      }
+
+      if (interactionEvents.length > 0) {
+        await db.conciergeInteraction.createMany({
+          data: interactionEvents,
+        });
+      }
+    } catch (analyticsError) {
+      console.error(
+        "Concierge analytics recording failed:",
+        analyticsError
+      );
+    }
+
+    return NextResponse.json({
+      reply,
+      products: recommendedProducts,
+      intent,
+
+      personalization: {
+        enabled: true,
+        preferredCategoryCount:
+          preferredCategories.size,
+      },
+
+      discovery: {
+        engine: "SHARED_PRODUCT_DISCOVERY",
+        matchedProducts: discoveredProductIds.length,
+        typoTolerant: true,
+        semanticTagsEnabled: true,
+      },
+
+      engine,
+      isFallback,
     });
-  }
-} catch (analyticsError) {
-  console.error(
-    "Concierge analytics recording failed:",
-    analyticsError
-  );
-}
-
-return NextResponse.json({
-  reply,
-  products: recommendedProducts,
-  intent,
-  personalization: {
-    enabled: true,
-    preferredCategoryCount: preferredCategories.size,
-  },
-  engine,
-  isFallback,
-});
   } catch (error: unknown) {
     console.error("Concierge API error:", error);
 
     return NextResponse.json(
       {
-        reply: "I'm having trouble searching the catalogue right now. Please try again.",
+        reply:
+          "I'm having trouble searching the catalogue right now. Please try again.",
         products: [],
         isFallback: true,
       },

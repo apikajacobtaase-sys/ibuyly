@@ -1,4 +1,4 @@
- import { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 
 export type ProductSort =
@@ -28,11 +28,11 @@ interface ProductDiscoveryRow {
 
   price: number | null;
   originalPrice: number | null;
-  discountPercent: number;
 
   stockQuantity: number;
   bestOfferId: string | null;
   bestVariantId: string | null;
+  storeId: string | null;
 
   imageUrl: string | null;
 
@@ -48,10 +48,153 @@ interface ProductDiscoveryRow {
   reviewCount: number;
 }
 
+const STOP_WORDS = new Set([
+  "a",
+  "an",
+  "the",
+  "and",
+  "or",
+  "by",
+  "for",
+  "to",
+  "of",
+  "in",
+  "on",
+  "with",
+  "is",
+  "are",
+  "me",
+  "i",
+  "want",
+  "need",
+  "looking",
+  "find",
+  "show",
+  "get",
+  "buy",
+  "please",
+  "some",
+  "any",
+]);
+
+// These words describe the intended audience or usage.
+// They help refine results but should not independently
+// determine the identity of a product.
+const MODIFIER_WORDS = new Set([
+  "men",
+  "mens",
+  "man",
+  "male",
+  "women",
+  "womens",
+  "woman",
+  "female",
+  "unisex",
+  "day",
+  "night",
+  "daily",
+]);
+
+function normaliseSearchQuery(query?: string) {
+  const normalisedQuery =
+    query
+      ?.toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim() ?? "";
+
+  const tokens = [
+    ...new Set(
+      normalisedQuery
+        .split(" ")
+        .filter(
+          (token) =>
+            token.length >= 2 &&
+            !STOP_WORDS.has(token)
+        )
+    ),
+  ];
+
+  const coreTokens = tokens.filter(
+    (token) => !MODIFIER_WORDS.has(token)
+  );
+
+  return {
+    normalisedQuery,
+    tokens,
+    coreTokens,
+  };
+}
+
+function buildExactTokenCondition(token: string) {
+  const term = `%${token}%`;
+
+  return Prisma.sql`(
+    p.title ILIKE ${term}
+    OR p.description ILIKE ${term}
+    OR c.name ILIKE ${term}
+    OR p.semantic_tags::text ILIKE ${term}
+    OR p.attributes::text ILIKE ${term}
+  )`;
+}
+
+// Uses individual catalogue words rather than comparing
+// the query against an entire product title.
+// This makes spelling correction more precise.
+function buildFuzzyTokenCondition(token: string) {
+  if (token.length < 4) {
+    return Prisma.sql`FALSE`;
+  }
+
+  return Prisma.sql`EXISTS (
+    SELECT 1
+    FROM regexp_split_to_table(
+      CONCAT(
+        COALESCE(LOWER(p.title), ''),
+        ' ',
+        COALESCE(LOWER(p.semantic_tags::text), '')
+      ),
+      '[^[:alnum:]]+'
+    ) AS candidate(word)
+    WHERE
+      LENGTH(candidate.word) >= 4
+      AND public.similarity(candidate.word::text, ${token}::text) >= 0.35
+  )`;
+}
+
+function buildSearchTokenCondition(token: string) {
+  return Prisma.sql`(
+    ${buildExactTokenCondition(token)}
+    OR ${buildFuzzyTokenCondition(token)}
+  )`;
+}
+
+function buildTokenRank(token: string) {
+  const term = `%${token}%`;
+
+  const fuzzyMatch = buildFuzzyTokenCondition(token);
+
+  return Prisma.sql`(
+    CASE
+      WHEN p.title ILIKE ${term} THEN 24
+      WHEN p.semantic_tags::text ILIKE ${term} THEN 22
+      WHEN p.attributes::text ILIKE ${term} THEN 18
+      WHEN c.name ILIKE ${term} THEN 15
+      WHEN p.description ILIKE ${term} THEN 10
+      WHEN ${fuzzyMatch} THEN 12
+      ELSE 0
+    END
+  )`;
+}
+
 export async function discoverProducts(
   params: ProductDiscoveryParams = {}
 ) {
-  const page = Math.max(1, Math.floor(params.page ?? 1));
+  const page = Math.max(
+    1,
+    Math.floor(params.page ?? 1)
+  );
+
   const limit = Math.min(
     50,
     Math.max(1, Math.floor(params.limit ?? 20))
@@ -62,14 +205,18 @@ export async function discoverProducts(
   const query = params.query?.trim();
   const categoryId = params.categoryId?.trim();
   const categorySlug = params.categorySlug?.trim();
-  const productIds = params.productIds
-  ? [...new Set(
-      params.productIds
-        .filter((id) => typeof id === "string")
-        .map((id) => id.trim())
-        .filter(Boolean)
-    )]
-  : undefined;
+
+  const productIds =
+    params.productIds !== undefined
+      ? [
+          ...new Set(
+            params.productIds
+              .filter((id) => typeof id === "string")
+              .map((id) => id.trim())
+              .filter(Boolean)
+          ),
+        ]
+      : undefined;
 
   const minPrice =
     typeof params.minPrice === "number" &&
@@ -88,32 +235,70 @@ export async function discoverProducts(
     maxPrice !== undefined &&
     minPrice > maxPrice
   ) {
-    throw new Error("Minimum price cannot exceed maximum price.");
+    throw new Error(
+      "Minimum price cannot exceed maximum price."
+    );
   }
+
+  const {
+    normalisedQuery,
+    tokens: searchTokens,
+    coreTokens,
+  } = normaliseSearchQuery(query);
 
   const conditions: Prisma.Sql[] = [
     Prisma.sql`p.status = 'ACTIVE'`,
   ];
-if (productIds !== undefined) {
-  if (productIds.length === 0) {
-    conditions.push(Prisma.sql`FALSE`);
-  } else {
-    conditions.push(
-      Prisma.sql`p.id IN (${Prisma.join(productIds)})`
-    );
+
+  // Optional product ID restriction.
+  if (productIds !== undefined) {
+    if (productIds.length === 0) {
+      conditions.push(Prisma.sql`FALSE`);
+    } else {
+      conditions.push(
+        Prisma.sql`p.id IN (${Prisma.join(productIds)})`
+      );
+    }
   }
-}
+
+  // Intelligent product search.
   if (query) {
-    const searchTerm = `%${query}%`;
+    if (searchTokens.length === 0) {
+      conditions.push(Prisma.sql`FALSE`);
+    } else {
+      const phraseTerm = `%${normalisedQuery}%`;
 
-    conditions.push(
-      Prisma.sql`(
-        p.title ILIKE ${searchTerm}
-        OR p.description ILIKE ${searchTerm}
-      )`
-    );
+      const phraseCondition = Prisma.sql`(
+        p.title ILIKE ${phraseTerm}
+        OR p.description ILIKE ${phraseTerm}
+        OR p.semantic_tags::text ILIKE ${phraseTerm}
+        OR p.attributes::text ILIKE ${phraseTerm}
+      )`;
+
+      // Core product terms determine whether a product
+      // qualifies for the search.
+      //
+      // Modifiers such as men, women and day refine
+      // relevance without independently matching products.
+      const qualifyingTokens =
+        coreTokens.length > 0
+          ? coreTokens
+          : searchTokens;
+
+      const tokenConditions = qualifyingTokens.map(
+        buildSearchTokenCondition
+      );
+
+      conditions.push(
+        Prisma.sql`(
+          ${phraseCondition}
+          OR (${Prisma.join(tokenConditions, " OR ")})
+        )`
+      );
+    }
   }
 
+  // Category filters.
   if (categoryId) {
     conditions.push(
       Prisma.sql`p.category_id = ${categoryId}`
@@ -124,6 +309,7 @@ if (productIds !== undefined) {
     );
   }
 
+  // Price filters.
   if (minPrice !== undefined) {
     conditions.push(
       Prisma.sql`bo.best_price >= ${minPrice}`
@@ -136,29 +322,93 @@ if (productIds !== undefined) {
     );
   }
 
-  // Price filters should never include products without a valid offer.
-  if (minPrice !== undefined || maxPrice !== undefined) {
+  if (
+    minPrice !== undefined ||
+    maxPrice !== undefined
+  ) {
     conditions.push(
       Prisma.sql`bo.best_price IS NOT NULL`
     );
   }
 
-  const whereClause = Prisma.join(conditions, " AND ");
+  const whereClause = Prisma.join(
+    conditions,
+    " AND "
+  );
 
+  // Relevance scoring.
+  const searchRank =
+    query && searchTokens.length > 0
+      ? (() => {
+          const phraseTerm = `%${normalisedQuery}%`;
+
+          const rankingTokens =
+            coreTokens.length > 0
+              ? coreTokens
+              : searchTokens;
+
+          const tokenRanks = rankingTokens.map(
+            buildTokenRank
+          );
+
+          const modifierRanks = searchTokens
+            .filter((token) =>
+              MODIFIER_WORDS.has(token)
+            )
+            .map((token) => {
+              const term = `%${token}%`;
+
+              return Prisma.sql`(
+                CASE
+                  WHEN p.title ILIKE ${term} THEN 5
+                  WHEN p.semantic_tags::text ILIKE ${term} THEN 4
+                  WHEN p.attributes::text ILIKE ${term} THEN 3
+                  ELSE 0
+                END
+              )`;
+            });
+
+          const allRanks = [
+            ...tokenRanks,
+            ...modifierRanks,
+          ];
+
+          return Prisma.sql`(
+            CASE
+              WHEN p.title ILIKE ${phraseTerm} THEN 100
+              WHEN p.semantic_tags::text ILIKE ${phraseTerm} THEN 90
+              WHEN p.attributes::text ILIKE ${phraseTerm} THEN 75
+              WHEN p.description ILIKE ${phraseTerm} THEN 60
+              ELSE 0
+            END
+            +
+            ${Prisma.join(allRanks, " + ")}
+          )`;
+        })()
+      : Prisma.sql`0`;
+
+  // Store-aware offer selection.
+  // Each product can have a separate best offer
+  // for each approved, active store.
   const offerCTE = Prisma.sql`
     WITH ranked_offers AS (
       SELECT
         pv.product_id,
         pv.id AS variant_id,
         pv.compare_at_price,
+
         so.id AS offer_id,
+        so.store_id,
         so.price,
         so.stock_quantity,
+
         sp.id AS seller_id,
-        sp.business_name,
-        sp.logo_url,
+
+        st.name AS store_name,
+        st.logo_url AS store_logo_url,
+
         ROW_NUMBER() OVER (
-          PARTITION BY pv.product_id
+          PARTITION BY pv.product_id, so.store_id
           ORDER BY
             so.price ASC,
             so.created_at ASC,
@@ -173,11 +423,17 @@ if (productIds !== undefined) {
       INNER JOIN seller_profiles sp
         ON sp.id = so.seller_id
 
+      INNER JOIN stores st
+        ON st.id = so.store_id
+
       WHERE
         pv.is_active = TRUE
         AND so.status = 'ACTIVE'
         AND so.stock_quantity > 0
         AND sp.is_active = TRUE
+        AND sp.verification_status = 'VERIFIED'
+        AND st.is_active = TRUE
+        AND st.approval_status = 'APPROVED'
     ),
 
     best_offers AS (
@@ -186,16 +442,19 @@ if (productIds !== undefined) {
         variant_id,
         compare_at_price,
         offer_id,
+        store_id,
         price AS best_price,
         stock_quantity,
         seller_id,
-        business_name,
-        logo_url
+        store_name,
+        store_logo_url
+
       FROM ranked_offers
       WHERE offer_rank = 1
     )
   `;
 
+  // Sorting.
   const orderBy = (() => {
     switch (params.sort) {
       case "price_asc":
@@ -218,10 +477,34 @@ if (productIds !== undefined) {
         `;
 
       case "newest":
+        return Prisma.sql`
+          p.created_at DESC
+        `;
+
       default:
-        return Prisma.sql`p.created_at DESC`;
+        return query
+          ? Prisma.sql`
+              "searchRank" DESC,
+              p.created_at DESC
+            `
+          : Prisma.sql`
+              p.created_at DESC
+            `;
     }
   })();
+
+  const diagnostic = await db.$queryRaw`
+    SELECT
+      current_database() AS database_name,
+      current_schema() AS schema_name,
+      current_setting('search_path') AS search_path,
+      to_regprocedure('public.similarity(text,text)')::text AS similarity_function
+  `;
+
+  console.log(
+    "PRODUCT DISCOVERY DB DIAGNOSTIC:",
+    diagnostic
+  );
 
   const [rows, countResult] = await Promise.all([
     db.$queryRaw<ProductDiscoveryRow[]>(Prisma.sql`
@@ -232,6 +515,7 @@ if (productIds !== undefined) {
           product_id,
           AVG(rating)::FLOAT AS avg_rating,
           COUNT(*)::INT AS review_count
+
         FROM reviews
         GROUP BY product_id
       )
@@ -243,11 +527,15 @@ if (productIds !== undefined) {
         p.description,
         p.created_at AS "createdAt",
 
+        ${searchRank} AS "searchRank",
+
         bo.best_price AS price,
         bo.compare_at_price AS "originalPrice",
         bo.stock_quantity AS "stockQuantity",
+
         bo.offer_id AS "bestOfferId",
         bo.variant_id AS "bestVariantId",
+        bo.store_id AS "storeId",
 
         COALESCE(
           primary_image.url,
@@ -261,7 +549,7 @@ if (productIds !== undefined) {
         ) AS "imageUrl",
 
         COALESCE(
-          bo.business_name,
+          bo.store_name,
           ps.business_name,
           'iBUY Marketplace'
         ) AS "sellerName",
@@ -273,7 +561,7 @@ if (productIds !== undefined) {
         ) AS "sellerId",
 
         COALESCE(
-          bo.logo_url,
+          bo.store_logo_url,
           ps.logo_url
         ) AS "sellerLogoUrl",
 
@@ -281,8 +569,15 @@ if (productIds !== undefined) {
         c.name AS "categoryName",
         c.slug AS "categorySlug",
 
-        COALESCE(rs.avg_rating, 0)::FLOAT AS "avgRating",
-        COALESCE(rs.review_count, 0)::INT AS "reviewCount"
+        COALESCE(
+          rs.avg_rating,
+          0
+        )::FLOAT AS "avgRating",
+
+        COALESCE(
+          rs.review_count,
+          0
+        )::INT AS "reviewCount"
 
       FROM products p
 
@@ -301,12 +596,16 @@ if (productIds !== undefined) {
 
       LEFT JOIN LATERAL (
         SELECT pi.url
+
         FROM product_images pi
+
         WHERE
           pi.product_id = p.id
           AND pi.is_primary = TRUE
+
         ORDER BY pi.sort_order ASC
         LIMIT 1
+
       ) primary_image ON TRUE
 
       WHERE ${whereClause}
@@ -334,7 +633,9 @@ if (productIds !== undefined) {
     `),
   ]);
 
-  const total = Number(countResult[0]?.total ?? 0);
+  const total = Number(
+    countResult[0]?.total ?? 0
+  );
 
   const products = rows.map((product) => {
     const price =
@@ -352,7 +653,9 @@ if (productIds !== undefined) {
       originalPrice !== null &&
       originalPrice > price
         ? Math.round(
-            ((originalPrice - price) / originalPrice) * 100
+            ((originalPrice - price) /
+              originalPrice) *
+              100
           )
         : 0;
 
@@ -366,9 +669,13 @@ if (productIds !== undefined) {
       originalPrice,
       discountPercent,
 
-      stockQuantity: Number(product.stockQuantity ?? 0),
+      stockQuantity: Number(
+        product.stockQuantity ?? 0
+      ),
+
       bestOfferId: product.bestOfferId,
       bestVariantId: product.bestVariantId,
+      storeId: product.storeId,
 
       imageUrl: product.imageUrl,
 
@@ -386,8 +693,13 @@ if (productIds !== undefined) {
         slug: product.categorySlug,
       },
 
-      avgRating: Number(product.avgRating ?? 0),
-      reviewCount: Number(product.reviewCount ?? 0),
+      avgRating: Number(
+        product.avgRating ?? 0
+      ),
+
+      reviewCount: Number(
+        product.reviewCount ?? 0
+      ),
 
       // Compatibility with existing customer components.
       rating: Number(product.avgRating ?? 0),

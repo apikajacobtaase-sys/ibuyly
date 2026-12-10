@@ -1,51 +1,104 @@
  // src/app/api/products/[slug]/route.ts
+
 import { db } from "@/lib/db";
 import { NextResponse } from "next/server";
 
-export async function GET(req: Request, { params }: { params: Promise<{ slug: string }> }) {
+export async function GET(
+  req: Request,
+  { params }: { params: Promise<{ slug: string }> }
+) {
   const { slug } = await params;
 
   try {
-    const product = await db.product.findUnique({
-      where: { slug, status: "ACTIVE" },
+    const eligibleOfferFilter = {
+      status: "ACTIVE" as const,
+      store: {
+        isActive: true,
+        approvalStatus: "APPROVED" as const,
+        seller: {
+          isActive: true,
+          verificationStatus: "VERIFIED" as const,
+        },
+      },
+    };
+
+    const product = await db.product.findFirst({
+      where: {
+        slug,
+        status: "ACTIVE",
+        variants: {
+          some: {
+            isActive: true,
+            sellerOffers: {
+              some: eligibleOfferFilter,
+            },
+          },
+        },
+      },
       include: {
-        images: { orderBy: { isPrimary: "desc" } },
+        images: {
+          orderBy: { isPrimary: "desc" },
+        },
         variants: {
           where: { isActive: true },
           include: {
             sellerOffers: {
-              where: { status: "ACTIVE" },
+              where: eligibleOfferFilter,
               include: {
-                seller: { select: { id: true, businessName: true } },
+                seller: {
+                  select: {
+                    id: true,
+                    businessName: true,
+                  },
+                },
+                store: {
+                  select: {
+                    id: true,
+                    name: true,
+                    logoUrl: true,
+                    isActive: true,
+                    approvalStatus: true,
+                  },
+                },
               },
-              orderBy: { price: "asc" }, // Cheapest first
+              orderBy: { price: "asc" },
             },
           },
         },
-        category: { select: { name: true, slug: true } },
+        category: {
+          select: {
+            name: true,
+            slug: true,
+          },
+        },
       },
     });
 
     if (!product) {
-      return NextResponse.json({ error: "Product not found" }, { status: 404 });
+      return NextResponse.json(
+        { error: "Product not found" },
+        { status: 404 }
+      );
     }
 
-    // Format variants to include their specific seller offers
-    const formattedVariants = product.variants.map((v) => {
-      const offers = v.sellerOffers.map((o) => ({
-        offerId: o.id,
-        sellerId: o.seller.id,
-        sellerName: o.seller.businessName,
-        price: parseFloat(o.price.toString()),
-        stockQuantity: o.stockQuantity,
-        status: o.status,
+    const formattedVariants = product.variants.map((variant) => {
+      const offers = variant.sellerOffers.map((offer) => ({
+        offerId: offer.id,
+        sellerId: offer.seller.id,
+        sellerName: offer.seller.businessName,
+        storeId: offer.store.id,
+        storeName: offer.store.name,
+        storeLogoUrl: offer.store.logoUrl,
+        price: Number(offer.price),
+        stockQuantity: offer.stockQuantity,
+        status: offer.status,
       }));
 
       return {
-        id: v.id,
-        name: v.sku || "Default Variant",
-        basePrice: parseFloat(v.price.toString()),
-        offers: offers,
+        id: variant.id,
+        name: variant.sku || "Default Variant",
+        basePrice: parseFloat(variant.price.toString()),
+        offers,
       };
     });
 
@@ -55,13 +108,17 @@ export async function GET(req: Request, { params }: { params: Promise<{ slug: st
         title: product.title,
         slug: product.slug,
         description: product.description,
-        images: product.images.map((img) => img.url),
+        images: product.images.map((image) => image.url),
         variants: formattedVariants,
         category: product.category,
       },
     });
-  } catch (error: any) {
-    console.error("🚨 Product details API error:", error);
-    return NextResponse.json({ error: "Failed to fetch product" }, { status: 500 });
+  } catch (error) {
+    console.error("Product details API error:", error);
+
+    return NextResponse.json(
+      { error: "Failed to fetch product" },
+      { status: 500 }
+    );
   }
 }

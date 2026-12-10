@@ -1,5 +1,4 @@
-// src/app/api/chat/route.ts
-import { db } from "@/lib/db";
+ import { db } from "@/lib/db";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import { NextResponse } from "next/server";
@@ -36,8 +35,7 @@ export async function POST(req: Request) {
     }
 
     const data = body as Record<string, unknown>;
-    const content =
-      typeof data.content === "string" ? data.content.trim() : "";
+    const content = typeof data.content === "string" ? data.content.trim() : "";
 
     if (!content || content.length > 2000) {
       return NextResponse.json(
@@ -49,7 +47,11 @@ export async function POST(req: Request) {
     let conversation;
 
     if (typeof data.conversationId === "string" && data.conversationId.trim()) {
-      if (data.receiverId !== undefined || data.productId !== undefined) {
+      if (
+        data.receiverId !== undefined ||
+        data.productId !== undefined ||
+        data.offerId !== undefined
+      ) {
         return NextResponse.json(
           { error: "Invalid conversation request" },
           { status: 400 }
@@ -71,51 +73,36 @@ export async function POST(req: Request) {
         );
       }
     } else {
-      const receiverId =
-        typeof data.receiverId === "string" ? data.receiverId.trim() : "";
-      const productId =
-        typeof data.productId === "string" ? data.productId.trim() : "";
+      const offerId =
+        typeof data.offerId === "string" ? data.offerId.trim() : "";
 
-      if (
-        !receiverId ||
-        !productId ||
-        receiverId.length > 191 ||
-        productId.length > 191 ||
-        receiverId === userId
-      ) {
+      if (!offerId || offerId.length > 191) {
         return NextResponse.json(
-          { error: "A valid seller and product are required" },
+          { error: "A valid store offer is required" },
           { status: 400 }
         );
       }
 
-      const seller = await db.sellerProfile.findFirst({
+      const offer = await db.sellerOffer.findFirst({
         where: {
-          userId: receiverId,
-          isActive: true,
-          verificationStatus: "VERIFIED",
-          user: {
-            isActive: true,
-            accountStatus: "ACTIVE",
-          },
-        },
-        select: { id: true, userId: true },
-      });
-
-      if (!seller) {
-        return NextResponse.json(
-          { error: "Seller is unavailable" },
-          { status: 404 }
-        );
-      }
-
-      const activeOffer = await db.sellerOffer.findFirst({
-        where: {
-          sellerId: seller.id,
+          id: offerId,
           status: "ACTIVE",
+          stockQuantity: { gt: 0 },
+          store: {
+            is: { isActive: true },
+          },
+          seller: {
+            is: {
+              isActive: true,
+              verificationStatus: "VERIFIED",
+              user: {
+                isActive: true,
+                accountStatus: "ACTIVE",
+              },
+            },
+          },
           variant: {
             is: {
-              productId,
               isActive: true,
               product: {
                 is: { status: "ACTIVE" },
@@ -123,21 +110,41 @@ export async function POST(req: Request) {
             },
           },
         },
-        select: { id: true },
+        select: {
+          id: true,
+          storeId: true,
+          seller: {
+            select: { userId: true },
+          },
+          variant: {
+            select: { productId: true },
+          },
+        },
       });
 
-      if (!activeOffer) {
+      if (!offer) {
         return NextResponse.json(
-          { error: "This seller does not have an active offer for this product" },
+          { error: "This store offer is unavailable" },
           { status: 404 }
+        );
+      }
+
+      const sellerUserId = offer.seller.userId;
+      const productId = offer.variant.productId;
+
+      if (sellerUserId === userId) {
+        return NextResponse.json(
+          { error: "You cannot start a conversation with your own store" },
+          { status: 400 }
         );
       }
 
       conversation = await db.conversation.findFirst({
         where: {
           buyerId: userId,
-          sellerId: seller.userId,
+          sellerId: sellerUserId,
           productId,
+          storeId: offer.storeId,
         },
         select: { id: true },
       });
@@ -146,8 +153,9 @@ export async function POST(req: Request) {
         conversation = await db.conversation.create({
           data: {
             buyerId: userId,
-            sellerId: seller.userId,
+            sellerId: sellerUserId,
             productId,
+            storeId: offer.storeId,
           },
           select: { id: true },
         });
@@ -177,7 +185,11 @@ export async function POST(req: Request) {
       console.error("Chat message saved, but Pusher delivery failed:", pusherError);
     }
 
-    return NextResponse.json({ success: true, message });
+    return NextResponse.json({
+      success: true,
+      conversationId: conversation.id,
+      message,
+    });
   } catch (error) {
     console.error("Chat error:", error);
     return NextResponse.json(

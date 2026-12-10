@@ -31,24 +31,33 @@ function createCurrentItem() {
 
     offer: {
       id: "offer-1",
+      status: "ACTIVE",
       sellerId,
       variantId: "variant-1",
 
       seller: {
         id: sellerId,
+        isActive: true,
+        verificationStatus: "VERIFIED",
         commissionRate: decimal(5),
       },
 
       store: {
         id: storeId,
         sellerId,
+        isActive: true,
+        approvalStatus: "APPROVED",
+        commissionRateOverride: null,
+        settlementAccount: null,
       },
     },
 
     variant: {
+      isActive: true,
       product: {
         id: "product-1",
         sellerId,
+        status: "ACTIVE",
       },
     },
   };
@@ -65,19 +74,24 @@ function createLegacyItem() {
     quantity: 1,
     price: decimal(50),
     discountAmount: decimal(0),
-
     offer: null,
 
     variant: {
+      isActive: true,
       product: {
         id: "product-1",
         sellerId,
+        status: "ACTIVE",
       },
     },
   };
 }
 
-function createOrder(item: any, total: number, discount = 0) {
+function createOrder(
+  item: ReturnType<typeof createCurrentItem> | ReturnType<typeof createLegacyItem>,
+  total: number,
+  discount = 0,
+) {
   return {
     id: orderId,
     status: "PENDING",
@@ -90,23 +104,23 @@ function createOrder(item: any, total: number, discount = 0) {
       currency: "GHS",
     },
 
-    discountCode: discount > 0
-      ? {
-          id: "discount-1",
-          sellerId,
-        }
-      : null,
+    discountCode:
+      discount > 0
+        ? {
+            id: "discount-1",
+            sellerId,
+          }
+        : null,
 
     discountAmount: decimal(discount),
     deliveryFee: decimal(0),
     totalAmount: decimal(total),
-
     items: [item],
   };
 }
 
 function setupTransaction(
-  order: any,
+  order: ReturnType<typeof createOrder>,
   claimCount = 1,
 ) {
   const tx = {
@@ -116,9 +130,7 @@ function setupTransaction(
     },
 
     payment: {
-      updateMany: vi.fn().mockResolvedValue({
-        count: claimCount,
-      }),
+      updateMany: vi.fn().mockResolvedValue({ count: claimCount }),
     },
 
     flashDeal: {
@@ -131,6 +143,24 @@ function setupTransaction(
 
     sellerFinancialRecord: {
       create: vi.fn().mockResolvedValue({}),
+    },
+
+    platformSettings: {
+      findUnique: vi.fn().mockResolvedValue({
+        defaultCommissionRate: decimal(5),
+      }),
+    },
+
+    storeSettlement: {
+      create: vi.fn().mockResolvedValue({
+        id: "settlement-1",
+      }),
+    },
+
+    settlementEvent: {
+      create: vi.fn().mockResolvedValue({
+        id: "settlement-event-1",
+      }),
     },
   };
 
@@ -152,7 +182,7 @@ describe("confirmSuccessfulPayment", () => {
 
     const result = await confirmSuccessfulPayment({
       reference: "PAYSTACK-REF-001",
-      verifiedVia: "verify",
+      verifiedVia: "webhook",
       paystackResponse: {
         status: "success",
       },
@@ -164,22 +194,17 @@ describe("confirmSuccessfulPayment", () => {
     });
 
     expect(tx.payment.updateMany).toHaveBeenCalledTimes(1);
-
     expect(tx.order.updateMany).toHaveBeenCalledTimes(1);
+    expect(tx.orderItem.update).toHaveBeenCalledTimes(1);
 
-    expect(tx.orderItem.update).toHaveBeenCalledWith({
-      where: {
-        id: "item-1",
-      },
-      data: {
-        commissionAmount: 4.5,
-      },
-    });
+    expect(tx.platformSettings.findUnique).toHaveBeenCalledTimes(1);
 
-    const records =
-      tx.sellerFinancialRecord.create.mock.calls.map(
-        (call: any) => call[0].data,
-      );
+    expect(tx.storeSettlement.create).toHaveBeenCalledTimes(1);
+    expect(tx.settlementEvent.create).toHaveBeenCalledTimes(1);
+
+    const records = tx.sellerFinancialRecord.create.mock.calls.map(
+      (call: any) => call[0].data,
+    );
 
     expect(records).toHaveLength(3);
 
@@ -213,6 +238,23 @@ describe("confirmSuccessfulPayment", () => {
         }),
       ]),
     );
+
+    const settlementCall = tx.storeSettlement.create.mock.calls[0][0];
+
+    expect(settlementCall.data).toEqual(
+      expect.objectContaining({
+        storeId,
+        orderId,
+        sellerId,
+        currency: "GHS",
+        grossAmount: 90,
+        commissionAmount: 4.5,
+        netAmount: 85.5,
+        status: "PENDING",
+      }),
+    );
+
+    expect(settlementCall.data.idempotencyKey).toBeTruthy();
   });
 
   it("confirms legacy checkout without creating financial records or commission", async () => {
@@ -233,14 +275,14 @@ describe("confirmSuccessfulPayment", () => {
     });
 
     expect(tx.payment.updateMany).toHaveBeenCalledTimes(1);
-
     expect(tx.order.updateMany).toHaveBeenCalledTimes(1);
 
     expect(tx.orderItem.update).not.toHaveBeenCalled();
 
-    expect(
-      tx.sellerFinancialRecord.create,
-    ).not.toHaveBeenCalled();
+    expect(tx.sellerFinancialRecord.create).not.toHaveBeenCalled();
+
+    expect(tx.storeSettlement.create).not.toHaveBeenCalled();
+    expect(tx.settlementEvent.create).not.toHaveBeenCalled();
   });
 
   it("flags legacy payment metadata for historical reconciliation", async () => {
@@ -255,8 +297,7 @@ describe("confirmSuccessfulPayment", () => {
       },
     });
 
-    const paymentUpdate =
-      tx.payment.updateMany.mock.calls[0][0];
+    const paymentUpdate = tx.payment.updateMany.mock.calls[0][0];
 
     expect(paymentUpdate.data.metadata).toEqual(
       expect.objectContaining({
@@ -287,13 +328,13 @@ describe("confirmSuccessfulPayment", () => {
           status: "success",
         },
       }),
-    ).rejects.toThrow(/Seller ownership validation failed/);
+    ).rejects.toThrow(/eligibility validation failed/);
 
     expect(tx.payment.updateMany).not.toHaveBeenCalled();
 
-    expect(
-      tx.sellerFinancialRecord.create,
-    ).not.toHaveBeenCalled();
+    expect(tx.sellerFinancialRecord.create).not.toHaveBeenCalled();
+
+    expect(tx.storeSettlement.create).not.toHaveBeenCalled();
   });
 
   it("does not duplicate financial records for an already successful payment", async () => {
@@ -321,5 +362,9 @@ describe("confirmSuccessfulPayment", () => {
     expect(tx.order.updateMany).not.toHaveBeenCalled();
 
     expect(tx.sellerFinancialRecord.create).not.toHaveBeenCalled();
+
+    expect(tx.storeSettlement.create).not.toHaveBeenCalled();
+
+    expect(tx.settlementEvent.create).not.toHaveBeenCalled();
   });
 });

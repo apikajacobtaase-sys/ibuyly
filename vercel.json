@@ -6,6 +6,12 @@
       "timezone": "Africa/Accra",
       "path": "/api/cron/cleanup-orders",
       "requestMethod": "GET"
+    },
+    "ibuy-settlement-retry": {
+      "schedule": "*/15 * * * *",
+      "timezone": "Africa/Accra",
+      "path": "/api/cron/retry-settlements",
+      "requestMethod": "GET"
     }
   }
 }

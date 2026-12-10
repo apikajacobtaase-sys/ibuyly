@@ -100,15 +100,22 @@ const loadMoreProducts = async () => {
 
     const newProducts: Product[] = data.products || [];
 
-    setProducts((current) => {
-      const existingIds = new Set(current.map((product) => product.id));
+  setProducts((current) => {
+  const existingOfferIds = new Set(
+    current.map((product) => product.bestOfferId ?? product.id)
+  );
 
-      return [
-        ...current,
-        ...newProducts.filter((product) => !existingIds.has(product.id)),
-      ];
-    });
+  const uniqueNewProducts = newProducts.filter((product) => {
+    const offerKey = product.bestOfferId ?? product.id;
 
+    if (existingOfferIds.has(offerKey)) return false;
+
+    existingOfferIds.add(offerKey);
+    return true;
+  });
+
+  return [...current, ...uniqueNewProducts];
+});
     setPage(nextPage);
     setHasMore(Boolean(data.hasMore));
   } catch (error) {
@@ -165,7 +172,7 @@ const loadMoreProducts = async () => {
             
             return (
               // ✅ Clean White Card with Subtle Border
-              <div key={product.id} className="bg-white rounded-xl border border-gray-200 overflow-hidden group relative flex flex-col hover:shadow-lg transition-shadow duration-300">
+              <div key={product.bestOfferId ?? product.id} className="bg-white rounded-xl border border-gray-200 overflow-hidden group relative flex flex-col hover:shadow-lg transition-shadow duration-300">
                 
                 {/* Wishlist Button */}
                 <div className="absolute top-3 right-3 z-10 flex flex-col gap-2">

@@ -37,7 +37,11 @@ interface Product {
   discountPercent: number;
   imageUrl: string | null;
   sellerName: string | null;
-  rating: number;
+sellerLogoUrl?: string | null;
+storeId?: string | null;
+bestOfferId?: string | null;
+bestVariantId?: string | null;
+rating: number;
   reviewCount: number;
   stockQuantity: number;
   inStock: boolean;
@@ -427,7 +431,7 @@ useEffect(() => {
 
                     {products.map((product) => (
                       <Link
-                        key={product.id}
+                        key={product.bestOfferId ?? product.id}
                         href={`/products/${product.slug}`}
                         className="group overflow-hidden rounded-xl border border-gray-200 bg-white transition hover:border-orange-300 hover:shadow-md"
                       >
@@ -464,10 +468,25 @@ useEffect(() => {
                         {/* Product information */}
                         <div className="space-y-2 p-3">
 
-                          <p className="truncate text-[10px] font-semibold uppercase tracking-wide text-gray-400">
-                            {product.sellerName || "iBUY Marketplace"}
-                          </p>
+                        <div className="flex min-w-0 items-center gap-2">
+  {product.sellerLogoUrl ? (
+    <Image
+      src={product.sellerLogoUrl}
+      alt={product.sellerName || "Store"}
+      width={24}
+      height={24}
+      className="h-6 w-6 shrink-0 rounded-full object-cover"
+    />
+  ) : (
+    <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-orange-100 text-[10px] font-bold text-orange-700">
+      {(product.sellerName || "S").charAt(0).toUpperCase()}
+    </div>
+  )}
 
+  <span className="truncate text-[10px] font-semibold uppercase tracking-wide text-gray-500">
+    {product.sellerName || "iBUY Marketplace"}
+  </span>
+</div>
                           <h4 className="line-clamp-2 min-h-9 text-xs font-medium leading-5 text-gray-800 sm:text-sm">
                             {product.title}
                           </h4>

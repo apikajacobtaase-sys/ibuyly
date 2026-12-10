@@ -10,12 +10,17 @@ const availableProductWhere = {
         some: {
           status: "ACTIVE" as const,
           stockQuantity: { gt: 0 },
+          store: {
+            isActive: true,
+          },
+          seller: {
+            isActive: true,
+          },
         },
       },
     },
   },
 };
-
 const availableCategoryWhere = {
   OR: [
     {
@@ -43,15 +48,19 @@ export async function GET(req: Request) {
       searchParams.get("include") === "subcategories";
 
     const categories = await db.category.findMany({
-  where: {
-    parentId: null,
-    isActive: true,
-  },
-  include: {
-    children: {
       where: {
-        isActive: true,
-      },
+  parentId: null,
+  isActive: true,
+  ...availableCategoryWhere,
+},
+  include: {
+   children: {
+  where: {
+    isActive: true,
+    products: {
+      some: availableProductWhere,
+    },
+  },
       orderBy: {
         name: "asc",
       },

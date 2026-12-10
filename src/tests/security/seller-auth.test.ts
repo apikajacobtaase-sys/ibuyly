@@ -1,4 +1,5 @@
- import { describe, it, expect, vi, beforeEach } from "vitest";
+
+import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   getServerSession: vi.fn(),
@@ -39,7 +40,6 @@ vi.mock("next/headers", () => ({
 import {
   authorizeSeller,
   authorizeStoreSelection,
-  ACTIVE_STORE_COOKIE,
 } from "@/lib/seller-auth";
 
 const userId = "staff-user-1";
@@ -129,7 +129,7 @@ describe("Seller authorization security", () => {
       expect(result.response.status).toBe(403);
     }
 
-    expect(mocks.storeFindFirst).not.toHaveBeenCalled();
+    expect(mocks.storeFindMany).not.toHaveBeenCalled();
   });
 
   it("rejects users whose account status is not ACTIVE", async () => {
@@ -148,12 +148,14 @@ describe("Seller authorization security", () => {
   });
 
   it("grants store owners all permissions", async () => {
-    mocks.storeFindFirst.mockResolvedValue({
-      ...store,
-      seller: {
-        userId,
+    mocks.storeFindMany.mockResolvedValue([
+      {
+        ...store,
+        seller: {
+          userId,
+        },
       },
-    });
+    ]);
 
     const result = await authorizeSeller();
 
@@ -162,6 +164,7 @@ describe("Seller authorization security", () => {
     if (result.authorized) {
       expect(result.isOwner).toBe(true);
       expect(result.permissions).toEqual(fullPermissions);
+      expect(result.storeId).toBe(storeId);
     }
 
     expect(mocks.membershipFindFirst).not.toHaveBeenCalled();
@@ -221,8 +224,37 @@ describe("Seller authorization security", () => {
     }
   });
 
-  it("rejects an unavailable selected store", async () => {
-    mocks.storeFindFirst.mockResolvedValue(null);
+  it("recovers access when the selected store cookie is stale", async () => {
+    mocks.cookies.mockResolvedValue({
+      get: vi.fn().mockReturnValue({
+        value: "stale-store-id",
+      }),
+    });
+
+    mocks.storeFindMany.mockResolvedValue([store]);
+
+    const result = await authorizeSeller();
+
+    expect(result.authorized).toBe(true);
+
+    if (result.authorized) {
+      expect(result.storeId).toBe(storeId);
+      expect(result.isOwner).toBe(false);
+    }
+
+    expect(mocks.membershipFindFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          userId,
+          storeId,
+          isActive: true,
+        },
+      })
+    );
+  });
+
+  it("rejects users with no eligible stores", async () => {
+    mocks.storeFindMany.mockResolvedValue([]);
 
     const result = await authorizeSeller();
 
@@ -251,7 +283,6 @@ describe("Seller authorization security", () => {
             verificationStatus: "VERIFIED",
           }),
         }),
-        take: 2,
       })
     );
   });
@@ -279,6 +310,26 @@ describe("Seller authorization security", () => {
       const body = await result.response.json();
 
       expect(body.code).toBe("STORE_SELECTION_REQUIRED");
+    }
+  });
+
+  it("uses the selected store when multiple stores are available", async () => {
+    const secondStore = {
+      ...store,
+      id: "store-2",
+    };
+
+    mocks.storeFindMany.mockResolvedValue([
+      store,
+      secondStore,
+    ]);
+
+    const result = await authorizeSeller();
+
+    expect(result.authorized).toBe(true);
+
+    if (result.authorized) {
+      expect(result.storeId).toBe(storeId);
     }
   });
 });

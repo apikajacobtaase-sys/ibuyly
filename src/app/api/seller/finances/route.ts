@@ -99,34 +99,33 @@ async function getSellerFinanceData(
   client: FinanceDb = db,
   storeId?: string
 ) {
-  const [records, payouts] = await Promise.all([
+  const [records, accountRecords, payouts] = await Promise.all([
+    // Transactions for the selected store.
     client.sellerFinancialRecord.findMany({
       where: {
         sellerId,
         ...(storeId ? { storeId } : {}),
       },
-      orderBy: {
-        createdAt: "desc",
-      },
+      orderBy: { createdAt: "desc" },
     }),
 
+    // All financial records for the consolidated seller account.
     storeId
-      ? Promise.resolve([])
-      : client.payout.findMany({
-          where: {
-            sellerId,
-          },
-          orderBy: {
-            createdAt: "desc",
-          },
-        }),
+      ? client.sellerFinancialRecord.findMany({
+          where: { sellerId },
+        })
+      : Promise.resolve(null),
+
+    // Payouts always belong to the consolidated seller account.
+    client.payout.findMany({
+      where: { sellerId },
+      orderBy: { createdAt: "desc" },
+    }),
   ]);
 
-  const balanceRecords = records.map((record) => {
+  const balanceRecords = (accountRecords ?? records).map((record) => {
     if (!isFinancialRecordType(record.type)) {
-      throw new Error(
-        `Unsupported financial record type: ${record.type}`
-      );
+      throw new Error(`Unsupported financial record type: ${record.type}`);
     }
 
     return {
@@ -138,9 +137,7 @@ async function getSellerFinanceData(
 
   const balancePayouts = payouts.map((payout) => {
     if (!isPayoutStatus(payout.status)) {
-      throw new Error(
-        `Unsupported payout status: ${payout.status}`
-      );
+      throw new Error(`Unsupported payout status: ${payout.status}`);
     }
 
     return {
@@ -150,46 +147,50 @@ async function getSellerFinanceData(
     };
   });
 
-  const balance = calculateSellerBalance(
+  // Seller-wide balance controls withdrawals.
+  const accountBalance = calculateSellerBalance(
     balanceRecords,
     balancePayouts
   );
 
+  // Store-level earnings exclude seller-account payouts.
+  const storeBalance = calculateSellerBalance(
+    records
+      .filter((record) => record.type !== "PAYOUT")
+      .map((record) => {
+        if (!isFinancialRecordType(record.type)) {
+          throw new Error(`Unsupported financial record type: ${record.type}`);
+        }
+
+        return {
+          id: record.id,
+          type: record.type,
+          amount: amountOf(record.amount),
+        };
+      }),
+    []
+  );
+
   const grossSales = records
     .filter((record) => record.type === "SALE")
-    .reduce(
-      (total, record) => total + amountOf(record.amount),
-      0
-    );
+    .reduce((total, record) => total + amountOf(record.amount), 0);
 
   const marketplaceFees = records
     .filter((record) => record.type === "FEE")
     .reduce(
-      (total, record) =>
-        total + Math.abs(amountOf(record.amount)),
+      (total, record) => total + Math.abs(amountOf(record.amount)),
       0
     );
 
   return {
     sellerId,
     storeId: storeId ?? null,
-
     grossSales: Number(grossSales.toFixed(2)),
     marketplaceFees: Number(marketplaceFees.toFixed(2)),
-
-    netBalance: Number(balance.earnedBalance.toFixed(2)),
-
-    // Payouts belong to the consolidated seller account.
-    totalPaidOut: storeId
-      ? null
-      : Number(balance.paidOut.toFixed(2)),
-
-    availableBalance: storeId
-      ? null
-      : Number(balance.availableBalance.toFixed(2)),
-
+    netBalance: Number(storeBalance.earnedBalance.toFixed(2)),
+    totalPaidOut: Number(accountBalance.paidOut.toFixed(2)),
+    availableBalance: Number(accountBalance.availableBalance.toFixed(2)),
     payoutScope: "SELLER_ACCOUNT",
-
     currency: "GHS",
 
     records: records.map((record) => ({
@@ -203,24 +204,19 @@ async function getSellerFinanceData(
       createdAt: record.createdAt.toISOString(),
     })),
 
-    pendingPayouts: storeId
-      ? []
-      : payouts
-          .filter((payout) =>
-            ["PENDING", "APPROVED", "PROCESSING"].includes(
-              payout.status
-            )
-          )
-          .map((payout) => ({
-            id: payout.id,
-            amount: amountOf(payout.amount),
-            paymentMethod: payout.paymentMethod || "UNKNOWN",
-            status: payout.status,
-            createdAt: payout.createdAt.toISOString(),
-          })),
+    pendingPayouts: payouts
+      .filter((payout) =>
+        ["PENDING", "APPROVED", "PROCESSING"].includes(payout.status)
+      )
+      .map((payout) => ({
+        id: payout.id,
+        amount: amountOf(payout.amount),
+        paymentMethod: payout.paymentMethod || "UNKNOWN",
+        status: payout.status,
+        createdAt: payout.createdAt.toISOString(),
+      })),
   };
 }
-
 // ==========================================
 // GET: Seller financial records
 // ==========================================
@@ -249,11 +245,8 @@ export async function GET(req: Request) {
       );
     }
 
-    // Owners can view consolidated seller-account finances.
-    // Staff members are always restricted to their selected store.
-    const storeId = access.isOwner
-      ? requestedStoreId
-      : access.storeId;
+    // Every user views finances for their currently selected store.
+const storeId = access.storeId;
 
     const finances = await getSellerFinanceData(
       access.sellerId,

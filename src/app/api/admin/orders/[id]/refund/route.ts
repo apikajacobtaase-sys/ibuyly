@@ -31,6 +31,84 @@ function toCents(value: Prisma.Decimal): number {
   return cents;
 }
 
+function refundStatusResponse(
+  operation: {
+    id: string;
+    status: string;
+    amount: Prisma.Decimal;
+    currency: string;
+    providerReference: string | null;
+  },
+  alreadyReserved: boolean
+) {
+  const refundOperation = {
+    id: operation.id,
+    status: operation.status,
+    amount: operation.amount.toNumber(),
+    currency: operation.currency,
+    providerReference: operation.providerReference,
+  };
+
+  switch (operation.status) {
+    case "SUCCEEDED":
+      return NextResponse.json({
+        success: true,
+        status: "SUCCEEDED",
+        message: "The refund has been completed successfully.",
+        refundOperation,
+      });
+
+    case "PENDING":
+    case "PROCESSING":
+      return NextResponse.json(
+        {
+          success: false,
+          status: operation.status,
+          message: alreadyReserved
+            ? "This refund is already reserved and is awaiting Paystack confirmation."
+            : "The order has been cancelled and the refund has been submitted. Final confirmation is pending.",
+          refundOperation,
+        },
+        { status: 202 }
+      );
+
+    case "REQUIRES_RECONCILIATION":
+      return NextResponse.json(
+        {
+          success: false,
+          status: "REQUIRES_RECONCILIATION",
+          message:
+            "The refund outcome is uncertain. Reconcile it with Paystack before attempting another refund.",
+          refundOperation,
+        },
+        { status: 202 }
+      );
+
+    case "FAILED":
+      return NextResponse.json(
+        {
+          success: false,
+          status: "FAILED",
+          error:
+            "Paystack rejected the refund. Review the operation before initiating another attempt.",
+          refundOperation,
+        },
+        { status: 502 }
+      );
+
+    default:
+      return NextResponse.json(
+        {
+          success: false,
+          status: operation.status,
+          error: "The refund operation has an unexpected status.",
+          refundOperation,
+        },
+        { status: 500 }
+      );
+  }
+}
+
 export async function POST(
   req: Request,
   { params }: { params: Promise<{ id: string }> }
@@ -38,7 +116,7 @@ export async function POST(
   try {
     const session = await getServerSession(authOptions);
 
-    if (!session || session.user?.role !== "ADMIN") {
+    if (!session?.user?.id || session.user.role !== "ADMIN") {
       return jsonError("Unauthorized", 403);
     }
 
@@ -277,7 +355,8 @@ export async function POST(
 
         const includeDeliveryFee = !deliveryAlreadyReserved;
 
-        // Nothing new remains to refund.
+        // Nothing new remains to refund. Return the actual state
+        // of the existing operation instead of assuming PROCESSING.
         if (
           remainingItems.length === 0 &&
           (!includeDeliveryFee ||
@@ -297,6 +376,7 @@ export async function POST(
               metadata: {
                 reason,
                 existingOperationId: latestOperation?.id ?? null,
+                existingOperationStatus: latestOperation?.status ?? null,
               } as Prisma.InputJsonValue,
             },
           });
@@ -358,14 +438,13 @@ export async function POST(
     if (!operation) {
       return NextResponse.json({
         success: true,
-        status: "PROCESSING",
+        status: "ALREADY_ACCOUNTED_FOR",
         message:
-          "The order has been cancelled. Its refund amount is already accounted for by existing refund operations.",
+          "The order has been cancelled. No additional refund is required because the refund amount is already accounted for by existing refund operations.",
       });
     }
 
-    // Never submit an operation that has already been claimed,
-    // completed, failed, or marked for reconciliation.
+    // Only submit a newly pending operation.
     if (operation.status === "PENDING") {
       try {
         await executeRefundOperation(operation.id);
@@ -376,6 +455,13 @@ export async function POST(
 
     const currentOperation = await db.refundOperation.findUnique({
       where: { id: operation.id },
+      select: {
+        id: true,
+        status: true,
+        amount: true,
+        currency: true,
+        providerReference: true,
+      },
     });
 
     if (!currentOperation) {
@@ -385,54 +471,9 @@ export async function POST(
       );
     }
 
-    if (currentOperation.status === "FAILED") {
-      return NextResponse.json(
-        {
-          success: false,
-          operationId: currentOperation.id,
-          status: currentOperation.status,
-          error:
-            "Paystack rejected the refund. Review the operation before initiating another attempt.",
-        },
-        { status: 502 }
-      );
-    }
-
-    if (
-      currentOperation.status === "REQUIRES_RECONCILIATION"
-    ) {
-      return NextResponse.json(
-        {
-          success: false,
-          operationId: currentOperation.id,
-          status: currentOperation.status,
-          error:
-            "The refund outcome is uncertain. Reconcile it with Paystack before attempting another refund.",
-        },
-        { status: 202 }
-      );
-    }
-
-    if (currentOperation.status === "SUCCEEDED") {
-      return NextResponse.json({
-        success: true,
-        operationId: currentOperation.id,
-        status: "SUCCEEDED",
-        message: "The refund has been completed successfully.",
-      });
-    }
-
-    return NextResponse.json(
-      {
-        success: true,
-        operationId: currentOperation.id,
-        status: currentOperation.status,
-        message:
-          reservation.alreadyReserved
-            ? "This refund is already reserved and is being processed."
-            : "The order has been cancelled and the refund has been submitted to Paystack. Final confirmation is pending.",
-      },
-      { status: 202 }
+    return refundStatusResponse(
+      currentOperation,
+      reservation.alreadyReserved
     );
   } catch (error) {
     console.error("[ADMIN REFUND] Failed:", error);
