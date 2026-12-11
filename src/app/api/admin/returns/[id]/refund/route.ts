@@ -55,7 +55,7 @@ export async function POST(
         throw new Error("RETURN_NOT_RECEIVED");
       }
 
-      // Reuse an already-created operation; never create a duplicate refund.
+      // Reuse an existing operation; never create a duplicate refund.
       if (returnRequest.refundOperation) {
         const existing = returnRequest.refundOperation;
 
@@ -110,12 +110,65 @@ export async function POST(
       },
     });
 
-    return NextResponse.json({
-      success: true,
-      message:
-        "Refund operation created. The return will be marked refunded only after successful payment confirmation.",
-      refundOperation: currentOperation,
-    });
+    if (!currentOperation) {
+      return NextResponse.json(
+        { error: "Refund operation could not be retrieved." },
+        { status: 500 }
+      );
+    }
+
+    switch (currentOperation.status) {
+      case "SUCCEEDED":
+        return NextResponse.json({
+          success: true,
+          message: "Refund successfully completed.",
+          refundOperation: currentOperation,
+        });
+
+      case "PENDING":
+      case "PROCESSING":
+        return NextResponse.json(
+          {
+            success: false,
+            message:
+              "Refund operation is awaiting Paystack confirmation. The return will be marked refunded after successful confirmation.",
+            refundOperation: currentOperation,
+          },
+          { status: 202 }
+        );
+
+      case "REQUIRES_RECONCILIATION":
+        return NextResponse.json(
+          {
+            success: false,
+            message:
+              "The refund outcome requires reconciliation. Verify its status with Paystack before taking further action.",
+            refundOperation: currentOperation,
+          },
+          { status: 202 }
+        );
+
+      case "FAILED":
+        return NextResponse.json(
+          {
+            success: false,
+            message:
+              "Paystack could not complete the refund. Review the failed operation before retrying.",
+            refundOperation: currentOperation,
+          },
+          { status: 502 }
+        );
+
+      default:
+        return NextResponse.json(
+          {
+            success: false,
+            message: "The refund operation has an unexpected status.",
+            refundOperation: currentOperation,
+          },
+          { status: 500 }
+        );
+    }
   } catch (error) {
     const errors: Record<string, { message: string; status: number }> = {
       RETURN_NOT_FOUND: {
@@ -127,7 +180,8 @@ export async function POST(
         status: 400,
       },
       REFUND_FAILED: {
-        message: "The linked refund operation failed. Review it before taking further action.",
+        message:
+          "The linked refund operation failed. Review it before taking further action.",
         status: 409,
       },
     };

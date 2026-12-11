@@ -87,15 +87,22 @@ useEffect(() => {
       throw new Error(data.error || "Failed to load more products.");
     }
 
-    setProducts((previous) => {
-      const existingIds = new Set(previous.map((product) => product.id));
+   setProducts((previous) => {
+  const existingOfferIds = new Set(
+    previous.map((product) => product.bestOfferId ?? product.id)
+  );
 
-      const newProducts = (data.products || []).filter(
-        (product: any) => !existingIds.has(product.id)
-      );
+  const newProducts = (data.products || []).filter((product: any) => {
+    const offerKey = product.bestOfferId ?? product.id;
 
-      return [...previous, ...newProducts];
-    });
+    if (existingOfferIds.has(offerKey)) return false;
+
+    existingOfferIds.add(offerKey);
+    return true;
+  });
+
+  return [...previous, ...newProducts];
+});
 
     setPage(nextPage);
     setHasMore(data.hasMore ?? false);
@@ -187,7 +194,7 @@ useEffect(() => {
   <>
     <div className="grid grid-cols-2 gap-2 md:grid-cols-4 md:gap-4">
       {products.map((product) => (
-        <ProductCard key={product.id} {...product} />
+        <ProductCard key={product.bestOfferId ?? product.id} {...product} />
       ))}
     </div>
 

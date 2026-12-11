@@ -1,4 +1,4 @@
-  import { db } from "@/lib/db";
+ import { db } from "@/lib/db";
 import { authOptions } from "@/lib/auth";
 import { getServerSession } from "next-auth";
 import { NextResponse } from "next/server";
@@ -63,12 +63,31 @@ export async function POST(req: Request) {
       ]),
     ].slice(0, 8);
 
-    // Load the actual product information from the database.
+    // Load only products with eligible, available offers.
     const databaseProducts = contextProductIds.length
       ? await db.product.findMany({
           where: {
             id: { in: contextProductIds },
             status: "ACTIVE",
+            variants: {
+              some: {
+                isActive: true,
+                sellerOffers: {
+                  some: {
+                    status: "ACTIVE",
+                    stockQuantity: { gt: 0 },
+                    store: {
+                      isActive: true,
+                      approvalStatus: "APPROVED",
+                      seller: {
+                        isActive: true,
+                        verificationStatus: "VERIFIED",
+                      },
+                    },
+                  },
+                },
+              },
+            },
           },
           select: {
             id: true,
@@ -85,6 +104,20 @@ export async function POST(req: Request) {
             variants: {
               where: {
                 isActive: true,
+                sellerOffers: {
+                  some: {
+                    status: "ACTIVE",
+                    stockQuantity: { gt: 0 },
+                    store: {
+                      isActive: true,
+                      approvalStatus: "APPROVED",
+                      seller: {
+                        isActive: true,
+                        verificationStatus: "VERIFIED",
+                      },
+                    },
+                  },
+                },
               },
               select: {
                 id: true,
@@ -93,8 +126,13 @@ export async function POST(req: Request) {
                   where: {
                     status: "ACTIVE",
                     stockQuantity: { gt: 0 },
-                    seller: {
+                    store: {
                       isActive: true,
+                      approvalStatus: "APPROVED",
+                      seller: {
+                        isActive: true,
+                        verificationStatus: "VERIFIED",
+                      },
                     },
                   },
                   select: {
@@ -195,7 +233,7 @@ export async function POST(req: Request) {
         .slice(-12);
     }
 
-    // Generate a response using the actual selected products.
+    // Generate a response using the actual eligible products.
     const result = await generateConciergeResponse({
       message,
       history,

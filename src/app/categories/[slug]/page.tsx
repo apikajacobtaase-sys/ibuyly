@@ -14,10 +14,14 @@ interface Product {
   compareAtPrice?: number | null;
   imageUrl?: string | null;
   sellerName?: string;
+  sellerLogoUrl?: string | null;
+  storeId?: string | null;
+  bestOfferId?: string | null;
+  bestVariantId?: string | null;
   stockQuantity: number;
   categoryName?: string | null;
-categorySlug?: string | null;
-category?: { name: string; slug: string } | null;
+  categorySlug?: string | null;
+  category?: { name: string; slug: string } | null;
 }
 
 export default function CategoryProductsPage() {
@@ -224,7 +228,7 @@ if (data.products?.length > 0) {
         ) : (
           <div className="grid grid-cols-2 md:grid-cols-4 gap-2 md:gap-4">
             {products.map((product) => (
-              <ProductCard key={product.id} {...product} />
+              <ProductCard key={product.bestOfferId ?? product.id} {...product} />
             ))}
           </div>
         )}

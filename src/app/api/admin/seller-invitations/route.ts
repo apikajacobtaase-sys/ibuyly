@@ -74,41 +74,68 @@ export async function POST(req: Request) {
     const email = validation.data.email.toLowerCase();
     const appUrl = getAppUrl();
 
+    // Only existing, active customer accounts may receive seller invitations.
     const existingUser = await db.user.findUnique({
       where: { email },
       select: {
         id: true,
+        email: true,
+        role: true,
+        isActive: true,
+        accountStatus: true,
         sellerProfile: {
-          select: { id: true },
+          select: {
+            id: true,
+          },
         },
       },
     });
 
-    if (existingUser?.sellerProfile) {
+    if (!existingUser) {
       return NextResponse.json(
-        { error: "This user already has a seller profile." },
-        { status: 409 }
+        {
+          error: "Only existing customer accounts can be invited.",
+        },
+        { status: 404 }
       );
     }
 
+    if (
+      existingUser.role !== "CUSTOMER" ||
+      !existingUser.isActive ||
+      existingUser.accountStatus !== "ACTIVE" ||
+      existingUser.sellerProfile
+    ) {
+      return NextResponse.json(
+        {
+          error: "This account is not eligible for seller onboarding.",
+        },
+        { status: 403 }
+      );
+    }
+
+    // Generate a cryptographically secure, single-use invitation token.
     const rawToken = randomBytes(32).toString("base64url");
 
+    // Only the hash is persisted.
     const tokenHash = createHash("sha256")
       .update(rawToken)
       .digest("hex");
 
-    const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000);
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 48 * 60 * 60 * 1000);
 
     const invitation = await db.$transaction(async (tx) => {
+      // Revoke previous outstanding invitations for this email.
       await tx.sellerInvitation.updateMany({
         where: {
           email,
           redeemedAt: null,
           revokedAt: null,
-          expiresAt: { gt: new Date() },
+          expiresAt: { gt: now },
         },
         data: {
-          revokedAt: new Date(),
+          revokedAt: now,
         },
       });
 
@@ -118,35 +145,36 @@ export async function POST(req: Request) {
           tokenHash,
           invitedBy: user.id,
           expiresAt,
+          lastSentAt: now,
+          sendCount: 1,
         },
       });
     });
 
+    // The token, not the invitation ID, authorizes access.
     const invitationUrl =
       `${appUrl}/seller-application?token=${encodeURIComponent(rawToken)}`;
 
     let inAppNotificationSent = false;
 
-    if (existingUser) {
-      try {
-        await db.notification.create({
-          data: {
-            userId: existingUser.id,
-            type: "SYSTEM",
-            title: "You're invited to become an iBUY seller!",
-            message:
-              "An administrator has invited you to apply for a seller account on iBUY. Open this notification to begin your application.",
-            link: `/seller-application?invitationId=${encodeURIComponent(invitation.id)}`,
-          },
-        });
+    try {
+      await db.notification.create({
+        data: {
+          userId: existingUser.id,
+          type: "SYSTEM",
+          title: "You're invited to become an iBUY seller!",
+          message:
+            "An administrator has invited you to apply for a seller account on iBUY. Open this notification to continue your application.",
+          link: invitationUrl,
+        },
+      });
 
-        inAppNotificationSent = true;
-      } catch (notificationError) {
-        console.error(
-          "Seller invitation notification failed:",
-          notificationError
-        );
-      }
+      inAppNotificationSent = true;
+    } catch (notificationError) {
+      console.error(
+        "Seller invitation notification failed:",
+        notificationError
+      );
     }
 
     await logAudit({
@@ -175,8 +203,8 @@ export async function POST(req: Request) {
             <p>Hello,</p>
 
             <p>
-              You have been invited to apply for a seller account on iBUY,
-              Ghana's online marketplace.
+              An administrator has invited you to apply for a seller account
+              on iBUY, Ghana's online marketplace.
             </p>
 
             <p>
@@ -185,8 +213,8 @@ export async function POST(req: Request) {
             </p>
 
             <p>
-              Sign in to your existing iBUY account or create an account
-              using the invited email address.
+              Sign in to your existing iBUY account using the invited email
+              address before continuing your application.
             </p>
 
             <p style="margin:28px 0;">
@@ -198,8 +226,14 @@ export async function POST(req: Request) {
               </a>
             </p>
 
-            <p>This invitation expires in 48 hours and can only be used once.</p>
-            <p>If you were not expecting this invitation, you can ignore this email.</p>
+            <p>
+              This invitation expires in 48 hours and can only be used once.
+            </p>
+
+            <p>
+              If you were not expecting this invitation, you can ignore this email.
+            </p>
+
             <p>The iBUY Team</p>
           </div>
         `,
@@ -207,7 +241,10 @@ export async function POST(req: Request) {
 
       emailSent = emailResult.success;
     } catch (emailError) {
-      console.error("Seller invitation email delivery failed:", emailError);
+      console.error(
+        "Seller invitation email delivery failed:",
+        emailError
+      );
     }
 
     return NextResponse.json(

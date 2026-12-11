@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   applicationFindUnique: vi.fn(),
   applicationUpdateMany: vi.fn(),
   applicationUpdate: vi.fn(),
+  sellerApplicationReviewCreate: vi.fn(),
   sellerProfileFindUnique: vi.fn(),
   sellerProfileCreate: vi.fn(),
   sellerProfileUpdate: vi.fn(),
@@ -56,10 +57,15 @@ const application = {
   businessName: "Jacob Electronics",
   businessType: "Electronics Retail",
   description: "An electronics retail business.",
+  proposedStoreName: "Jacob Electronics",
+  proposedStoreDescription: "An electronics retail business.",
   status: "PENDING",
   user: {
     id: "seller-user-1",
     email: "seller@example.com",
+    role: "CUSTOMER",
+    isActive: true,
+    accountStatus: "ACTIVE",
   },
   sellerProfile: null,
 };
@@ -69,6 +75,9 @@ const tx = {
     findUnique: mocks.applicationFindUnique,
     updateMany: mocks.applicationUpdateMany,
     update: mocks.applicationUpdate,
+  },
+  sellerApplicationReview: {
+    create: mocks.sellerApplicationReviewCreate,
   },
   sellerProfile: {
     findUnique: mocks.sellerProfileFindUnique,
@@ -119,6 +128,7 @@ describe("Admin seller application review security", () => {
     mocks.applicationFindUnique.mockResolvedValue(application);
     mocks.applicationUpdateMany.mockResolvedValue({ count: 1 });
     mocks.applicationUpdate.mockResolvedValue({});
+    mocks.sellerApplicationReviewCreate.mockResolvedValue({});
 
     mocks.sellerProfileFindUnique.mockResolvedValue(null);
 
@@ -185,6 +195,13 @@ describe("Admin seller application review security", () => {
       makeRequest({
         applicationId: "application-1",
         action: "NEEDS_INFO",
+        questions: [
+          {
+            id: "business-registration",
+            question: "Provide your registration details.",
+            type: "LONG_ANSWER",
+          },
+        ],
       })
     );
 
@@ -205,6 +222,13 @@ describe("Admin seller application review security", () => {
       makeRequest({
         applicationId: "application-1",
         action: "NEEDS_INFO",
+        questions: [
+          {
+            id: "business-registration",
+            question: "Provide your registration details.",
+            type: "LONG_ANSWER",
+          },
+        ],
       })
     );
 
@@ -249,6 +273,8 @@ describe("Admin seller application review security", () => {
         }),
       })
     );
+
+    expect(mocks.sellerApplicationReviewCreate).toHaveBeenCalled();
 
     expect(mocks.logAudit).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -328,6 +354,8 @@ describe("Admin seller application review security", () => {
       data: expect.objectContaining({
         sellerId: "seller-profile-1",
         name: "Jacob Electronics",
+        approvalStatus: "APPROVED",
+        isActive: true,
       }),
     });
 
@@ -339,6 +367,8 @@ describe("Admin seller application review security", () => {
         sellerProfileId: "seller-profile-1",
       },
     });
+
+    expect(mocks.sellerApplicationReviewCreate).toHaveBeenCalled();
 
     expect(mocks.logAudit).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -386,6 +416,8 @@ describe("Admin seller application review security", () => {
         }),
       })
     );
+
+    expect(mocks.sellerApplicationReviewCreate).toHaveBeenCalled();
 
     expect(mocks.logAudit).toHaveBeenCalledWith(
       expect.objectContaining({

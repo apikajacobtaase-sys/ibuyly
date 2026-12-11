@@ -8,13 +8,29 @@ import { InitializePaymentSchema } from "@/lib/validators/payment";
 import crypto from "crypto";
 import { Prisma } from "@prisma/client";
 
+const eligibleOfferWhere = {
+  status: "ACTIVE" as const,
+  stockQuantity: { gt: 0 },
+  store: {
+    isActive: true,
+    approvalStatus: "APPROVED" as const,
+    seller: {
+      isActive: true,
+      verificationStatus: "VERIFIED" as const,
+    },
+  },
+};
+
 export async function POST(req: Request) {
   try {
     // 1. Authenticate the customer.
     const session = await getServerSession(authOptions);
 
     if (!session?.user?.id) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+      return NextResponse.json(
+        { error: "Unauthorized" },
+        { status: 401 }
+      );
     }
 
     // 2. Validate the request.
@@ -49,30 +65,31 @@ export async function POST(req: Request) {
     }
 
     // 4. Determine delivery eligibility and applicable delivery zone.
-  const localityCheck = await db.locality.findFirst({
-  where: {
-    id: address.localityId,
-    isActive: true,
-    district: {
-      isActive: true,
-      region: {
-        isActive: true,
-      },
-    },
-  },
-  include: {
-    deliveryZones: {
+    const localityCheck = await db.locality.findFirst({
       where: {
-        deliveryZone: {
-          status: "ACTIVE",
+        id: address.localityId,
+        isActive: true,
+        district: {
+          isActive: true,
+          region: {
+            isActive: true,
+          },
         },
       },
       include: {
-        deliveryZone: true,
+        deliveryZones: {
+          where: {
+            deliveryZone: {
+              status: "ACTIVE",
+            },
+          },
+          include: {
+            deliveryZone: true,
+          },
+        },
       },
-    },
-  },
-});
+    });
+
     if (!localityCheck || localityCheck.deliveryZones.length === 0) {
       return NextResponse.json(
         {
@@ -115,8 +132,7 @@ export async function POST(req: Request) {
       );
     }
 
-    // This endpoint creates a Paystack payment.
-    // Reject unsupported payment methods rather than silently charging online.
+    // This endpoint creates Paystack payments only.
     if (requestedPaymentMethod !== "PAYSTACK") {
       return NextResponse.json(
         {
@@ -129,35 +145,58 @@ export async function POST(req: Request) {
 
     const deliveryFee = deliveryZone.baseDeliveryFee.toNumber();
 
-    // 6. Fetch active products and their active variants.
-    const productIds = [...new Set(items.map((item) => item.productId))];
+    // 6. Fetch active products with eligible seller offers.
+    const productIds = [
+      ...new Set(items.map((item) => item.productId)),
+    ];
 
     const products = await db.product.findMany({
       where: {
         id: { in: productIds },
         status: "ACTIVE",
+        variants: {
+          some: {
+            isActive: true,
+            sellerOffers: {
+              some: eligibleOfferWhere,
+            },
+          },
+        },
       },
       select: {
         id: true,
-        sellerId: true,
         title: true,
         variants: {
-          where: { isActive: true },
-          take: 1,
+          where: {
+            isActive: true,
+          },
           select: {
             id: true,
-            price: true,
-            stockQuantity: true,
+            sellerOffers: {
+              where: eligibleOfferWhere,
+              orderBy: {
+                price: "asc",
+              },
+              select: {
+                id: true,
+                sellerId: true,
+                price: true,
+                stockQuantity: true,
+              },
+            },
           },
         },
       },
     });
 
-    const productMap = new Map(products.map((product) => [product.id, product]));
+    const productMap = new Map(
+      products.map((product) => [product.id, product])
+    );
 
-    // 7. Validate stock and calculate the product subtotal.
+    // 7. Validate eligible offers and calculate the product subtotal.
     const orderItemsData: Array<{
       variantId: string;
+      offerId: string;
       sellerId: string;
       title: string;
       quantity: number;
@@ -172,54 +211,68 @@ export async function POST(req: Request) {
       if (!product) {
         return NextResponse.json(
           {
-            error: `Product not found or inactive: ${item.productId}`,
+            error:
+              `Product not found, inactive, or unavailable for purchase: ${item.productId}`,
           },
           { status: 400 }
         );
       }
 
-      if (!product.sellerId) {
+      // Find the cheapest eligible offer with sufficient stock.
+      const availableOffers = product.variants.flatMap(
+        (variant) =>
+          variant.sellerOffers
+            .filter(
+              (offer) =>
+                offer.stockQuantity >= item.quantity
+            )
+            .map((offer) => ({
+              variant,
+              offer,
+            }))
+      );
+
+      const selected = availableOffers.sort(
+        (a, b) =>
+          Number(a.offer.price) - Number(b.offer.price)
+      )[0];
+
+      if (!selected) {
+        const availableStock = Math.max(
+          0,
+          ...product.variants.flatMap((variant) =>
+            variant.sellerOffers.map(
+              (offer) => offer.stockQuantity
+            )
+          )
+        );
+
         return NextResponse.json(
           {
-            error: `Product "${product.title}" has no assigned seller and cannot be purchased.`,
+            error:
+              availableStock === 0
+                ? `No eligible seller offer is currently available for "${product.title}".`
+                : `Insufficient stock for "${product.title}". Maximum available: ${availableStock}.`,
           },
           { status: 400 }
         );
       }
 
-      const variant = product.variants[0];
+      const unitPrice = Number(selected.offer.price);
 
-      if (!variant) {
-        return NextResponse.json(
-          {
-            error: `No active variant for product: ${product.title}`,
-          },
-          { status: 400 }
-        );
-      }
-
-      if (variant.stockQuantity < item.quantity) {
-        return NextResponse.json(
-          {
-            error: `Insufficient stock for "${product.title}". Only ${variant.stockQuantity} available.`,
-          },
-          { status: 400 }
-        );
-      }
-
-      const unitPrice = variant.price.toNumber();
       productSubtotal += unitPrice * item.quantity;
 
       orderItemsData.push({
-        variantId: variant.id,
-        sellerId: product.sellerId,
+        variantId: selected.variant.id,
+        offerId: selected.offer.id,
+        sellerId: selected.offer.sellerId,
         title: product.title,
         quantity: item.quantity,
         price: unitPrice,
       });
     }
 
-    // Add delivery exactly once, after calculating the product subtotal.
+    // Add delivery exactly once.
     const subtotalWithDelivery = productSubtotal + deliveryFee;
 
     // 8. Validate the delivery zone's minimum product order.
@@ -263,7 +316,6 @@ export async function POST(req: Request) {
 
         if (isValidDate && hasUsageLeft && meetsMinOrder) {
           if (voucher.type === "PERCENTAGE") {
-            // Calculate percentage discounts on products, not delivery.
             discountAmount =
               (productSubtotal * voucher.value.toNumber()) / 100;
 
@@ -285,7 +337,7 @@ export async function POST(req: Request) {
       }
     }
 
-    // Never allow a voucher to reduce the amount below the delivery fee.
+    // Never allow a voucher to reduce the amount below delivery fee.
     discountAmount = Math.min(
       Math.max(0, discountAmount),
       productSubtotal
@@ -297,9 +349,10 @@ export async function POST(req: Request) {
     );
 
     // 10. Generate a unique payment reference.
-    const reference = `IBUY-${Date.now()}-${crypto.randomBytes(8).toString("hex")}`;
+    const reference =
+      `IBUY-${Date.now()}-${crypto.randomBytes(8).toString("hex")}`;
 
-    // 11. Create the order and payment, and decrement stock atomically.
+    // 11. Create order/payment and reserve seller-offer stock atomically.
     const order = await db.$transaction(
       async (tx) => {
         const newOrder = await tx.order.create({
@@ -341,29 +394,45 @@ export async function POST(req: Request) {
 
         if (appliedVoucherId) {
           await tx.voucher.update({
-            where: { id: appliedVoucherId },
+            where: {
+              id: appliedVoucherId,
+            },
             data: {
-              usedCount: { increment: 1 },
+              usedCount: {
+                increment: 1,
+              },
             },
           });
         }
 
         for (const item of orderItemsData) {
-          // Conditional update prevents stock from becoming negative
-          // if another customer buys the item concurrently.
-          const stockUpdate = await tx.productVariant.updateMany({
+          // Recheck offer, store and seller eligibility while reserving stock.
+          const stockUpdate = await tx.sellerOffer.updateMany({
             where: {
-              id: item.variantId,
-              stockQuantity: { gte: item.quantity },
+              id: item.offerId,
+              status: "ACTIVE",
+              stockQuantity: {
+                gte: item.quantity,
+              },
+              store: {
+                isActive: true,
+                approvalStatus: "APPROVED",
+                seller: {
+                  isActive: true,
+                  verificationStatus: "VERIFIED",
+                },
+              },
             },
             data: {
-              stockQuantity: { decrement: item.quantity },
+              stockQuantity: {
+                decrement: item.quantity,
+              },
             },
           });
 
           if (stockUpdate.count !== 1) {
             throw new Error(
-              `Insufficient stock for "${item.title}". Please try again.`
+              `The offer for "${item.title}" is no longer available or has insufficient stock. Please try again.`
             );
           }
         }
@@ -371,11 +440,12 @@ export async function POST(req: Request) {
         return newOrder;
       },
       {
-        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        isolationLevel:
+          Prisma.TransactionIsolationLevel.Serializable,
       }
     );
 
-    // 12. Return the server-calculated totals.
+    // 12. Return server-calculated totals.
     return NextResponse.json({
       success: true,
       orderId: order.id,
@@ -393,7 +463,9 @@ export async function POST(req: Request) {
     if (error instanceof Prisma.PrismaClientKnownRequestError) {
       if (error.code === "P2002") {
         return NextResponse.json(
-          { error: "Duplicate payment reference. Please try again." },
+          {
+            error: "Duplicate payment reference. Please try again.",
+          },
           { status: 409 }
         );
       }
@@ -421,7 +493,10 @@ export async function POST(req: Request) {
 
     if (
       error instanceof Error &&
-      error.message.startsWith("Insufficient stock")
+      (
+        error.message.startsWith("Insufficient stock") ||
+        error.message.startsWith("The offer for")
+      )
     ) {
       return NextResponse.json(
         { error: error.message },
@@ -430,7 +505,9 @@ export async function POST(req: Request) {
     }
 
     return NextResponse.json(
-      { error: "Failed to initialize payment. Please try again." },
+      {
+        error: "Failed to initialize payment. Please try again.",
+      },
       { status: 500 }
     );
   }

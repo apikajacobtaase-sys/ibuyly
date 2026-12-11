@@ -1,4 +1,4 @@
- import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { Prisma } from "@prisma/client";
 import {
   toCents,
@@ -65,11 +65,14 @@ describe("Seller ledger calculations", () => {
         { id: "item-1", amountCents: 1000 },
         { id: "item-2", amountCents: 2000 },
       ],
-      300
+      300,
     );
 
     expect(allocations.get("item-1")).toBe(100);
     expect(allocations.get("item-2")).toBe(200);
+    expect(
+      [...allocations.values()].reduce((sum, value) => sum + value, 0),
+    ).toBe(300);
   });
 
   it("calculates seller gross sales, discounts and commission", () => {
@@ -88,7 +91,7 @@ describe("Seller ledger calculations", () => {
     order.discountAmount = money(10);
 
     expect(() => calculateSellerLedger(order)).toThrow(
-      /discount allocation does not reconcile/
+      /discount allocation does not reconcile/,
     );
   });
 
@@ -97,7 +100,7 @@ describe("Seller ledger calculations", () => {
     order.payment.amount = money(250);
 
     expect(() => calculateSellerLedger(order)).toThrow(
-      /payment amount reconciliation failed/
+      /payment amount reconciliation failed/,
     );
   });
 
@@ -106,7 +109,7 @@ describe("Seller ledger calculations", () => {
     order.items[0].offer!.sellerId = "seller-2";
 
     expect(() => calculateSellerLedger(order)).toThrow(
-      /Seller or Store ownership validation failed/
+      /Seller or Store ownership validation failed/,
     );
   });
 
@@ -115,7 +118,7 @@ describe("Seller ledger calculations", () => {
     order.items[0].offer!.seller.commissionRate = money(150);
 
     expect(() => calculateSellerLedger(order)).toThrow(
-      /Invalid commission rate/
+      /Invalid commission rate/,
     );
   });
 });

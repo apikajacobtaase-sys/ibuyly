@@ -1,9 +1,13 @@
- // src/app/api/seller/stores/route.ts
+// src/app/api/seller/stores/route.ts
 import { db } from "@/lib/db";
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { z } from "zod";
-import { authorizeSeller, ACTIVE_STORE_COOKIE } from "@/lib/seller-auth";
+import {
+  authorizeSeller,
+  authorizeSellerOwner,
+  ACTIVE_STORE_COOKIE,
+} from "@/lib/seller-auth";
 
 const createStoreSchema = z.object({
   name: z.string().trim().min(2).max(100),
@@ -24,7 +28,11 @@ function createStoreSlug(name: string, sellerId: string) {
 
 export async function GET() {
   try {
-    const access = await authorizeSeller();
+    const ownerAccess = await authorizeSellerOwner();
+
+    const access = ownerAccess.authorized
+      ? ownerAccess
+      : await authorizeSeller();
 
     if (!access.authorized) {
       return access.response;
@@ -35,6 +43,7 @@ export async function GET() {
     const stores = await db.store.findMany({
       where: {
         isActive: true,
+        approvalStatus: "APPROVED",
         seller: {
           isActive: true,
           verificationStatus: "VERIFIED",
@@ -61,6 +70,7 @@ export async function GET() {
         logoUrl: true,
         sellerId: true,
         createdAt: true,
+        approvalStatus: true,
         seller: {
           select: {
             userId: true,
@@ -108,6 +118,7 @@ export async function GET() {
         logoUrl: store.logoUrl,
         sellerId: store.sellerId,
         verificationStatus: store.seller.verificationStatus,
+        approvalStatus: store.approvalStatus,
         accessRole: isOwner ? "OWNER" : membership?.role ?? "STAFF",
         isOwner,
         permissions: {
@@ -148,17 +159,10 @@ export async function GET() {
 
 export async function POST(req: Request) {
   try {
-    const access = await authorizeSeller();
+    const access = await authorizeSellerOwner();
 
     if (!access.authorized) {
       return access.response;
-    }
-
-    if (!access.isOwner) {
-      return NextResponse.json(
-        { error: "Only the seller account owner can create stores." },
-        { status: 403 }
-      );
     }
 
     const parsed = createStoreSchema.safeParse(await req.json());
@@ -196,6 +200,9 @@ export async function POST(req: Request) {
         slug,
         description: description || null,
         logoUrl: logoUrl || null,
+        approvalStatus: "PENDING_REVIEW",
+        isActive: false,
+        submittedAt: new Date(),
       },
       select: {
         id: true,
@@ -204,14 +211,17 @@ export async function POST(req: Request) {
         slug: true,
         description: true,
         logoUrl: true,
+        approvalStatus: true,
         isActive: true,
+        submittedAt: true,
         createdAt: true,
       },
     });
 
     return NextResponse.json(
       {
-        message: "Store created successfully.",
+        message:
+          "Store application submitted successfully. It will become active after approval.",
         store,
       },
       { status: 201 }

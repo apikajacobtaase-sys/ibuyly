@@ -17,6 +17,18 @@ const AddItemSchema = z.object({
   quantity: z.number().int().positive().max(100).default(1),
 });
 
+const eligibleOfferWhere = {
+  status: "ACTIVE" as const,
+  store: {
+    isActive: true,
+    approvalStatus: "APPROVED" as const,
+    seller: {
+      isActive: true,
+      verificationStatus: "VERIFIED" as const,
+    },
+  },
+};
+
 async function getCartIdentity() {
   const session = await getServerSession(authOptions);
 
@@ -83,7 +95,16 @@ function attachGuestCookie(
 
 async function getFormattedItems(cartId: string) {
   const items = await db.cartItem.findMany({
-    where: { cartId },
+    where: {
+      cartId,
+      variant: {
+        isActive: true,
+        product: {
+          status: "ACTIVE",
+        },
+      },
+      offer: eligibleOfferWhere,
+    },
     include: {
       variant: {
         include: {
@@ -114,74 +135,76 @@ async function getFormattedItems(cartId: string) {
             take: 1,
           },
           seller: {
-            select: { id: true, businessName: true },
+            select: {
+              id: true,
+              businessName: true,
+            },
           },
         },
       },
     },
   });
 
-  // ✅ Filter out items where the variant or product is missing (clean up stale cart items)
-  const validItems = items.filter(item => item.variant && item.variant.product);
+  const validItems = items.filter(
+    (item) => item.variant && item.variant.product && item.offer,
+  );
 
   return validItems.map((item) => {
-  const offer = item.offer;
-  const deal = offer?.flashDeals?.[0];
+    const offer = item.offer!;
+    const deal = offer.flashDeals?.[0];
 
-  const remaining = deal
-    ? deal.dealQuantity - deal.soldQuantity - deal.reservedQuantity
-    : 0;
+    const remaining = deal
+      ? deal.dealQuantity - deal.soldQuantity - deal.reservedQuantity
+      : 0;
 
-  const hasValidDeal =
-    !!deal &&
-    remaining > 0 &&
-    Number(deal.promotionalPrice) > 0 &&
-    Number(deal.promotionalPrice) < Number(offer.price);
+    const hasValidDeal =
+      !!deal &&
+      remaining > 0 &&
+      Number(deal.promotionalPrice) > 0 &&
+      Number(deal.promotionalPrice) < Number(offer.price);
 
-  const regularPrice = offer
-    ? Number(offer.price)
-    : Number(item.variant.price);
+    const regularPrice = Number(offer.price);
 
-  const price = hasValidDeal
-    ? Number(deal.promotionalPrice)
-    : regularPrice;
+    const price = hasValidDeal
+      ? Number(deal!.promotionalPrice)
+      : regularPrice;
 
-  const regularStock = offer
-    ? offer.stockQuantity
-    : item.variant.stockQuantity;
+    const regularStock = offer.stockQuantity;
 
-  const stock = hasValidDeal
-    ? Math.min(regularStock, remaining)
-    : regularStock;
+    const stock = hasValidDeal
+      ? Math.min(regularStock, remaining)
+      : regularStock;
 
-  return {
-    id: item.id,
-    productId: item.variant.productId,
-    variantId: item.variantId,
-    offerId: item.offerId,
-    title: item.variant.product.title,
-    slug: item.variant.product.slug,
-    imageUrl: item.variant.product.images[0]?.url ?? null,
-    price,
-    originalPrice: hasValidDeal ? regularPrice : null,
-    flashDealId: hasValidDeal ? deal.id : null,
-    dealEndsAt: hasValidDeal ? deal.endsAt.toISOString() : null,
-    stockQuantity: stock,
-    sellerId: offer?.sellerId ?? "unknown",
-    sellerName: offer?.seller?.businessName ?? "Seller",
-    quantity: Math.min(item.quantity, stock),
-    isSelected: true,
-  };
-});
+    return {
+      id: item.id,
+      productId: item.variant.productId,
+      variantId: item.variantId,
+      offerId: item.offerId,
+      title: item.variant.product.title,
+      slug: item.variant.product.slug,
+      imageUrl: item.variant.product.images[0]?.url ?? null,
+      price,
+      originalPrice: hasValidDeal ? regularPrice : null,
+      flashDealId: hasValidDeal ? deal!.id : null,
+      dealEndsAt: hasValidDeal ? deal!.endsAt.toISOString() : null,
+      stockQuantity: stock,
+      sellerId: offer.sellerId,
+      sellerName: offer.seller.businessName ?? "Seller",
+      quantity: Math.min(item.quantity, stock),
+      isSelected: true,
+    };
+  });
 }
 
-// ✅ SINGLE GET EXPORT
 export async function GET() {
   try {
     const identity = await getCartIdentity();
-    
+
     if (!identity.cartId) {
-      return NextResponse.json({ authenticated: false, items: [] });
+      return NextResponse.json({
+        authenticated: false,
+        items: [],
+      });
     }
 
     const items = await getFormattedItems(identity.cartId);
@@ -195,6 +218,7 @@ export async function GET() {
     );
   } catch (error) {
     console.error("GET Cart Error:", error);
+
     return NextResponse.json(
       { error: "Failed to fetch cart" },
       { status: 500 },
@@ -202,7 +226,6 @@ export async function GET() {
   }
 }
 
-// POST /api/cart
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
@@ -215,25 +238,32 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { variantId, offerId, quantity } = parsed.data;
+    const { variantId, offerId, quantity, productId } = parsed.data;
     const identity = await getCartIdentity();
 
-    const offer = await db.sellerOffer.findUnique({
-      where: { id: offerId },
+    const offer = await db.sellerOffer.findFirst({
+      where: {
+        id: offerId,
+        variantId,
+        ...eligibleOfferWhere,
+        variant: {
+          isActive: true,
+          product: {
+            status: "ACTIVE",
+            ...(productId ? { id: productId } : {}),
+          },
+        },
+      },
       include: {
         variant: {
-          include: { product: true },
+          include: {
+            product: true,
+          },
         },
       },
     });
 
-    if (
-      !offer ||
-      offer.variantId !== variantId ||
-      offer.status !== "ACTIVE" ||
-      !offer.variant.isActive ||
-      offer.variant.product.status !== "ACTIVE"
-    ) {
+    if (!offer) {
       return attachGuestCookie(
         NextResponse.json(
           { error: "This seller's offer is no longer available." },
@@ -247,7 +277,10 @@ export async function POST(req: NextRequest) {
 
     if (stock <= 0) {
       return attachGuestCookie(
-        NextResponse.json({ error: "This item is out of stock." }, { status: 409 }),
+        NextResponse.json(
+          { error: "This item is out of stock." },
+          { status: 409 },
+        ),
         identity,
       );
     }
@@ -300,20 +333,21 @@ export async function POST(req: NextRequest) {
   }
 }
 
-// PATCH /api/cart
 export async function PATCH(req: NextRequest) {
   try {
     const body = await req.json();
 
-    const schema = z.object({
-      cartItemId: z.string().min(1),
-      quantity: z.number().int().positive().max(100).optional(),
-      isSelected: z.boolean().optional(),
-    }).refine(
-      (data) =>
-        data.quantity !== undefined || data.isSelected !== undefined,
-      { message: "Provide a quantity or selection update." },
-    );
+    const schema = z
+      .object({
+        cartItemId: z.string().min(1),
+        quantity: z.number().int().positive().max(100).optional(),
+        isSelected: z.boolean().optional(),
+      })
+      .refine(
+        (data) =>
+          data.quantity !== undefined || data.isSelected !== undefined,
+        { message: "Provide a quantity or selection update." },
+      );
 
     const parsed = schema.safeParse(body);
 
@@ -332,12 +366,52 @@ export async function PATCH(req: NextRequest) {
         id: cartItemId,
         cartId: identity.cartId,
       },
-      include: { offer: true },
+      include: {
+        offer: {
+          include: {
+            store: {
+              include: {
+                seller: true,
+              },
+            },
+          },
+        },
+        variant: {
+          include: {
+            product: true,
+          },
+        },
+      },
     });
 
     if (!item) {
       return attachGuestCookie(
-        NextResponse.json({ error: "Cart item not found" }, { status: 404 }),
+        NextResponse.json(
+          { error: "Cart item not found" },
+          { status: 404 },
+        ),
+        identity,
+      );
+    }
+
+    const offer = item.offer;
+
+    const isEligible =
+      !!offer &&
+      offer.status === "ACTIVE" &&
+      offer.store.isActive &&
+      offer.store.approvalStatus === "APPROVED" &&
+      offer.store.seller.isActive &&
+      offer.store.seller.verificationStatus === "VERIFIED" &&
+      item.variant.isActive &&
+      item.variant.product.status === "ACTIVE";
+
+    if (!isEligible) {
+      return attachGuestCookie(
+        NextResponse.json(
+          { error: "This seller's offer is no longer available." },
+          { status: 409 },
+        ),
         identity,
       );
     }
@@ -345,11 +419,14 @@ export async function PATCH(req: NextRequest) {
     let finalQuantity = quantity;
 
     if (quantity !== undefined) {
-      const stock = item.offer?.stockQuantity ?? 0;
+      const stock = offer.stockQuantity;
 
       if (stock <= 0) {
         return attachGuestCookie(
-          NextResponse.json({ error: "This item is out of stock." }, { status: 409 }),
+          NextResponse.json(
+            { error: "This item is out of stock." },
+            { status: 409 },
+          ),
           identity,
         );
       }
@@ -360,8 +437,12 @@ export async function PATCH(req: NextRequest) {
     await db.cartItem.update({
       where: { id: item.id },
       data: {
-        ...(finalQuantity !== undefined && { quantity: finalQuantity }),
-        ...(isSelected !== undefined && { isSelected }),
+        ...(finalQuantity !== undefined && {
+          quantity: finalQuantity,
+        }),
+        ...(isSelected !== undefined && {
+          isSelected,
+        }),
       },
     });
 
@@ -379,7 +460,6 @@ export async function PATCH(req: NextRequest) {
   }
 }
 
-// DELETE /api/cart?itemId=...
 export async function DELETE(req: NextRequest) {
   try {
     const identity = await getCartIdentity();
@@ -393,7 +473,10 @@ export async function DELETE(req: NextRequest) {
 
     if (!itemId) {
       return attachGuestCookie(
-        NextResponse.json({ error: "Cart item ID is required" }, { status: 400 }),
+        NextResponse.json(
+          { error: "Cart item ID is required" },
+          { status: 400 },
+        ),
         identity,
       );
     }

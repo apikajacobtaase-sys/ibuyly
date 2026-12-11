@@ -24,7 +24,9 @@ function toCents(value: Prisma.Decimal): number {
   return cents;
 }
 
-function eventAmountToCents(value: string | number | undefined) {
+function eventAmountToCents(
+  value: string | number | undefined
+): number {
   const amount = Number(value);
 
   if (!Number.isSafeInteger(amount) || amount <= 0) {
@@ -41,8 +43,7 @@ function toJson(value: unknown): Prisma.InputJsonValue {
 export async function finalizeRefundOperation(event: RefundEvent) {
   const reference = event.refund_reference;
 
-  // Some early pending events do not contain a refund reference.
-  // They cannot safely identify one of several partial refunds.
+  // Early pending events may not contain a refund reference.
   if (!reference) {
     return {
       matched: false,
@@ -61,11 +62,11 @@ export async function finalizeRefundOperation(event: RefundEvent) {
       items: {
         include: {
           orderItem: {
-  select: {
-    sellerId: true,
-    storeId: true,
-  },
-},
+            select: {
+              sellerId: true,
+              storeId: true,
+            },
+          },
         },
       },
     },
@@ -81,9 +82,13 @@ export async function finalizeRefundOperation(event: RefundEvent) {
   const status = event.status?.toLowerCase();
 
   if (
-    !["pending", "processing", "processed", "failed", "needs-attention"].includes(
-      status ?? ""
-    )
+    ![
+      "pending",
+      "processing",
+      "processed",
+      "failed",
+      "needs-attention",
+    ].includes(status ?? "")
   ) {
     throw new Error("Unsupported Paystack refund status.");
   }
@@ -123,30 +128,54 @@ export async function finalizeRefundOperation(event: RefundEvent) {
       `;
 
       const locked = await tx.refundOperation.findUnique({
-        where: { id: operation.id },
+        where: {
+          id: operation.id,
+        },
         include: {
           payment: true,
           items: {
             include: {
               orderItem: {
-  select: {
-    sellerId: true,
-    storeId: true,
-  },
-},
+                select: {
+                  sellerId: true,
+                  storeId: true,
+                },
+              },
             },
           },
         },
       });
+
       if (!locked) {
-  throw new Error("Refund operation disappeared.");
-}
+        throw new Error("Refund operation disappeared.");
+      }
 
-
+      // Duplicate successful webhook.
       if (locked.status === "SUCCEEDED") {
         return {
           matched: true,
           status: "SUCCEEDED",
+          alreadyFinalized: true,
+        };
+      }
+
+      // Duplicate failed webhook.
+      if (locked.status === "FAILED" && status === "failed") {
+        return {
+          matched: true,
+          status: "FAILED",
+          alreadyFinalized: true,
+        };
+      }
+
+      // Duplicate reconciliation notification.
+      if (
+        locked.status === "REQUIRES_RECONCILIATION" &&
+        status === "needs-attention"
+      ) {
+        return {
+          matched: true,
+          status: "REQUIRES_RECONCILIATION",
           alreadyFinalized: true,
         };
       }
@@ -165,7 +194,9 @@ export async function finalizeRefundOperation(event: RefundEvent) {
       // Intermediate provider states do not create accounting entries.
       if (status === "pending" || status === "processing") {
         await tx.refundOperation.update({
-          where: { id: locked.id },
+          where: {
+            id: locked.id,
+          },
           data: {
             status: "PROCESSING",
             providerResponse,
@@ -180,7 +211,9 @@ export async function finalizeRefundOperation(event: RefundEvent) {
 
       if (status === "needs-attention") {
         await tx.refundOperation.update({
-          where: { id: locked.id },
+          where: {
+            id: locked.id,
+          },
           data: {
             status: "REQUIRES_RECONCILIATION",
             providerResponse,
@@ -195,7 +228,9 @@ export async function finalizeRefundOperation(event: RefundEvent) {
 
       if (status === "failed") {
         await tx.refundOperation.update({
-          where: { id: locked.id },
+          where: {
+            id: locked.id,
+          },
           data: {
             status: "FAILED",
             providerResponse,
@@ -215,8 +250,6 @@ export async function finalizeRefundOperation(event: RefundEvent) {
         },
       });
 
-      // Our accounting records and operation status are committed in
-      // one transaction. Existing records here indicate an anomaly.
       if (existingRecords.length > 0) {
         throw new Error(
           "Refund accounting records already exist. Manual reconciliation required."
@@ -224,108 +257,113 @@ export async function finalizeRefundOperation(event: RefundEvent) {
       }
 
       const storeTotals = new Map<
-  string,
-  {
-    sellerId: string;
-    storeId: string | null;
-    grossCents: number;
-    discountCents: number;
-    commissionCents: number;
-  }
->();
+        string,
+        {
+          sellerId: string;
+          storeId: string | null;
+          grossCents: number;
+          discountCents: number;
+          commissionCents: number;
+        }
+      >();
 
-for (const item of locked.items) {
-  const sellerId = item.orderItem.sellerId;
-  const storeId = item.orderItem.storeId ?? null;
+      for (const item of locked.items) {
+        const sellerId = item.orderItem.sellerId;
+        const storeId = item.orderItem.storeId ?? null;
 
-  if (!sellerId) {
-    throw new Error(
-      `Refund item ${item.orderItemId} has no seller.`
-    );
-  }
+        if (!sellerId) {
+          throw new Error(
+            `Refund item ${item.orderItemId} has no seller.`
+          );
+        }
 
-  const key = JSON.stringify([sellerId, storeId]);
+        const key = JSON.stringify([sellerId, storeId]);
 
-  const totals = storeTotals.get(key) ?? {
-    sellerId,
-    storeId,
-    grossCents: 0,
-    discountCents: 0,
-    commissionCents: 0,
-  };
+        const totals = storeTotals.get(key) ?? {
+          sellerId,
+          storeId,
+          grossCents: 0,
+          discountCents: 0,
+          commissionCents: 0,
+        };
 
-  totals.grossCents += toCents(item.grossAmount);
-  totals.discountCents += toCents(item.discountAmount);
-  totals.commissionCents += toCents(
-    item.commissionReversal
-  );
+        totals.grossCents += toCents(item.grossAmount);
+        totals.discountCents += toCents(item.discountAmount);
+        totals.commissionCents += toCents(
+          item.commissionReversal
+        );
 
-  storeTotals.set(key, totals);
-}
+        storeTotals.set(key, totals);
+      }
 
-for (const totals of storeTotals.values()) {
-  const { sellerId, storeId } = totals;
+      for (const totals of storeTotals.values()) {
+        const { sellerId, storeId } = totals;
 
-  const description =
-    `Refund for order #${locked.orderId.slice(-8).toUpperCase()}`;
+        const description =
+          `Refund for order #${locked.orderId.slice(-8).toUpperCase()}`;
 
-  // Reverse original gross merchandise sale.
-  if (totals.grossCents > 0) {
-    await tx.sellerFinancialRecord.create({
-      data: {
-        sellerId,
-        storeId,
-        orderId: locked.orderId,
-        refundOperationId: locked.id,
-        type: "REFUND",
-        amount: -(totals.grossCents / 100),
-        currency: locked.currency,
-        description,
-      },
-    });
-  }
+        // Reverse original gross merchandise sale.
+        if (totals.grossCents > 0) {
+          await tx.sellerFinancialRecord.create({
+            data: {
+              sellerId,
+              storeId,
+              orderId: locked.orderId,
+              refundOperationId: locked.id,
+              type: "REFUND",
+              amount: -(totals.grossCents / 100),
+              currency: locked.currency,
+              description,
+            },
+          });
+        }
 
-  // Restore the seller-funded discount.
-  if (totals.discountCents > 0) {
-    await tx.sellerFinancialRecord.create({
-      data: {
-        sellerId,
-        storeId,
-        orderId: locked.orderId,
-        refundOperationId: locked.id,
-        type: "DISCOUNT_REVERSAL",
-        amount: totals.discountCents / 100,
-        currency: locked.currency,
-        description: `${description} - Discount reversal`,
-      },
-    });
-  }
+        // Restore the seller-funded discount.
+        if (totals.discountCents > 0) {
+          await tx.sellerFinancialRecord.create({
+            data: {
+              sellerId,
+              storeId,
+              orderId: locked.orderId,
+              refundOperationId: locked.id,
+              type: "DISCOUNT_REVERSAL",
+              amount: totals.discountCents / 100,
+              currency: locked.currency,
+              description: `${description} - Discount reversal`,
+            },
+          });
+        }
 
-  // Reverse platform commission.
-  if (totals.commissionCents > 0) {
-    await tx.sellerFinancialRecord.create({
-      data: {
-        sellerId,
-        storeId,
-        orderId: locked.orderId,
-        refundOperationId: locked.id,
-        type: "FEE_REVERSAL",
-        amount: totals.commissionCents / 100,
-        currency: locked.currency,
-        description: `${description} - Commission reversal`,
-      },
-    });
-  }
-}
+        // Reverse platform commission.
+        if (totals.commissionCents > 0) {
+          await tx.sellerFinancialRecord.create({
+            data: {
+              sellerId,
+              storeId,
+              orderId: locked.orderId,
+              refundOperationId: locked.id,
+              type: "FEE_REVERSAL",
+              amount: totals.commissionCents / 100,
+              currency: locked.currency,
+              description: `${description} - Commission reversal`,
+            },
+          });
+        }
+      }
 
+      // Mark the refund operation successful.
       await tx.refundOperation.update({
-        where: { id: locked.id },
+        where: {
+          id: locked.id,
+        },
         data: {
           status: "SUCCEEDED",
           providerResponse,
           completedAt: new Date(),
         },
       });
+
+      // Update any linked return.
       const linkedReturn = await tx.return.updateMany({
         where: {
           refundOperationId: locked.id,
@@ -339,8 +377,11 @@ for (const totals of storeTotals.values()) {
       });
 
       if (linkedReturn.count > 1) {
-        throw new Error("Multiple returns linked to one refund operation.");
+        throw new Error(
+          "Multiple returns linked to one refund operation."
+        );
       }
+
       // Recalculate cumulative successful refunds.
       const successfulOperations = await tx.refundOperation.findMany({
         where: {
@@ -357,56 +398,69 @@ for (const totals of storeTotals.values()) {
         0
       );
 
-      const originalPaymentCents = toCents(locked.payment.amount);
+      const originalPaymentCents = toCents(
+        locked.payment.amount
+      );
 
       if (totalRefundedCents > originalPaymentCents) {
         throw new Error(
           "Successful refunds exceed the original payment. Reconciliation required."
         );
       }
+
+      // Record successful refund audit.
       await tx.auditLog.create({
-  data: {
-    userId: locked.initiatedById,
-    action: "REFUND_OPERATION_SUCCEEDED",
-    resourceType: "RefundOperation",
-    resourceId: locked.id,
-    metadata: {
-      orderId: locked.orderId,
-      paymentId: locked.paymentId,
-      amount: locked.amount.toNumber(),
-      currency: locked.currency,
-      provider: locked.provider,
-      providerReference: locked.providerReference,
-    } as Prisma.InputJsonValue,
-  },
-});
+        data: {
+          userId: locked.initiatedById,
+          action: "REFUND_OPERATION_SUCCEEDED",
+          resourceType: "RefundOperation",
+          resourceId: locked.id,
+          metadata: {
+            orderId: locked.orderId,
+            paymentId: locked.paymentId,
+            amount: locked.amount.toNumber(),
+            currency: locked.currency,
+            provider: locked.provider,
+            providerReference: locked.providerReference,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
       // Only a fully refunded payment becomes REFUNDED.
       if (totalRefundedCents === originalPaymentCents) {
         await tx.payment.update({
-          where: { id: locked.paymentId },
-          data: { status: "REFUNDED" },
+          where: {
+            id: locked.paymentId,
+          },
+          data: {
+            status: "REFUNDED",
+          },
         });
 
         await tx.order.update({
-          where: { id: locked.orderId },
-          data: { status: "REFUNDED" },
+          where: {
+            id: locked.orderId,
+          },
+          data: {
+            status: "REFUNDED",
+          },
         });
 
         await tx.auditLog.create({
-  data: {
-    userId: locked.initiatedById,
-    action: "ORDER_REFUNDED",
-    resourceType: "Order",
-    resourceId: locked.orderId,
-    metadata: {
-      paymentId: locked.paymentId,
-      totalRefunded: totalRefundedCents / 100,
-      originalPayment: originalPaymentCents / 100,
-      currency: locked.currency,
-      provider: locked.provider,
-    } as Prisma.InputJsonValue,
-  },
-});
+          data: {
+            userId: locked.initiatedById,
+            action: "ORDER_REFUNDED",
+            resourceType: "Order",
+            resourceId: locked.orderId,
+            metadata: {
+              paymentId: locked.paymentId,
+              totalRefunded: totalRefundedCents / 100,
+              originalPayment: originalPaymentCents / 100,
+              currency: locked.currency,
+              provider: locked.provider,
+            } as Prisma.InputJsonValue,
+          },
+        });
       }
 
       return {

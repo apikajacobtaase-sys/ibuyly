@@ -204,7 +204,7 @@ try {
         
         <div className="flex items-baseline gap-1 mb-1">
           <span className="text-sm font-bold text-orange-600">
-            GHâ‚µ {numericPrice.toFixed(2)}
+            GHS {numericPrice.toFixed(2)}
           </span>
           {numericCompare && numericCompare > numericPrice && (
             <span className="text-[10px] text-gray-400 line-through">

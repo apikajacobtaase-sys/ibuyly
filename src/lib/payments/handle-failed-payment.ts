@@ -1,4 +1,4 @@
- import { db } from "@/lib/db";
+import { db } from "@/lib/db";
 import { Prisma } from "@prisma/client";
 
 type HandleFailedPaymentInput = {
@@ -93,10 +93,7 @@ export async function handleFailedPayment({
     }
 
     for (const item of order.items) {
-      if (
-        !Number.isSafeInteger(item.quantity) ||
-        item.quantity <= 0
-      ) {
+      if (!Number.isSafeInteger(item.quantity) || item.quantity <= 0) {
         throw new Error(
           `Invalid quantity for order item ${item.id}.`
         );
@@ -154,14 +151,14 @@ export async function handleFailedPayment({
         }
 
         const restored = await tx.productVariant.updateMany({
-            where: {
-  id: item.variantId,
-  product: {
-    is: {
-      sellerId: item.sellerId,
-    },
-  },
-},
+          where: {
+            id: item.variantId,
+            product: {
+              is: {
+                sellerId: item.sellerId,
+              },
+            },
+          },
           data: {
             stockQuantity: {
               increment: item.quantity,
@@ -202,7 +199,7 @@ export async function handleFailedPayment({
 
     // Release discount usage reservation.
     if (order.discountCodeId) {
-      await tx.discountCode.updateMany({
+      const released = await tx.discountCode.updateMany({
         where: {
           id: order.discountCodeId,
           usedCount: {
@@ -215,6 +212,12 @@ export async function handleFailedPayment({
           },
         },
       });
+
+      if (released.count !== 1) {
+        throw new Error(
+          `Could not release discount usage reservation for order ${orderId}.`
+        );
+      }
     }
 
     return { processed: true };

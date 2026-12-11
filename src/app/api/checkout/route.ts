@@ -217,10 +217,7 @@ export async function POST(req: Request) {
               },
             },
             store: {
-              select: {
-                id: true,
-                sellerId: true,
-                isActive: true,
+              include: {
                 seller: {
                   select: {
                     id: true,
@@ -254,26 +251,20 @@ export async function POST(req: Request) {
         );
       }
 
-      const store = offer.store;
-      const seller = offer.seller;
-      const storeSeller = store?.seller;
-
       if (
-        !store ||
-        !seller ||
-        !storeSeller ||
-        !store.isActive ||
-        !seller.isActive ||
-        seller.verificationStatus !== "VERIFIED" ||
-        !storeSeller.isActive ||
-        storeSeller.verificationStatus !== "VERIFIED" ||
-        seller.id !== offer.sellerId ||
-        storeSeller.id !== offer.sellerId ||
-        store.sellerId !== offer.sellerId ||
-        store.id !== offer.storeId
+        !offer.seller ||
+        !offer.store ||
+        !offer.seller.isActive ||
+        offer.seller.verificationStatus !== "VERIFIED" ||
+        !offer.store.isActive ||
+        offer.store.approvalStatus !== "APPROVED" ||
+        offer.store.sellerId !== offer.sellerId ||
+        !offer.store.seller.isActive ||
+        offer.store.seller.verificationStatus !== "VERIFIED" ||
+        offer.store.seller.id !== offer.sellerId
       ) {
         throw new CheckoutError(
-          "One or more stores are currently unavailable. Please refresh your cart.",
+          "This seller or store is not currently eligible to accept orders.",
           409
         );
       }
@@ -422,9 +413,8 @@ export async function POST(req: Request) {
     if (!Number.isSafeInteger(subtotalCents)) {
       throw new CheckoutError("The order total is too large.", 400);
     }
-
-    // Enforce the delivery zone's minimum merchandise order value.
-    const minOrderValue = zone.minOrderValue;
+        // Enforce the delivery zone's minimum merchandise order value.
+    const minOrderValue = zoneLocality.deliveryZone.minOrderValue;
 
     if (
       minOrderValue !== null &&
@@ -617,8 +607,7 @@ export async function POST(req: Request) {
         for (const item of cartItems) {
           const offer = item.offer!;
 
-          // Revalidate the exact offer, store, and both seller relations
-          // in the same atomic operation that reserves its inventory.
+          // Reserve normal seller inventory.
           const stockUpdate = await tx.sellerOffer.updateMany({
             where: {
               id: offer.id,
@@ -626,11 +615,19 @@ export async function POST(req: Request) {
               storeId: offer.storeId,
               status: "ACTIVE",
               stockQuantity: { gte: item.quantity },
+              seller: {
+                is: {
+                  id: offer.sellerId,
+                  isActive: true,
+                  verificationStatus: "VERIFIED",
+                },
+              },
               store: {
                 is: {
                   id: offer.storeId,
                   sellerId: offer.sellerId,
                   isActive: true,
+                  approvalStatus: "APPROVED",
                   seller: {
                     is: {
                       id: offer.sellerId,
@@ -638,13 +635,6 @@ export async function POST(req: Request) {
                       verificationStatus: "VERIFIED",
                     },
                   },
-                },
-              },
-              seller: {
-                is: {
-                  id: offer.sellerId,
-                  isActive: true,
-                  verificationStatus: "VERIFIED",
                 },
               },
             },
@@ -895,7 +885,6 @@ export async function POST(req: Request) {
       );
     }
 
-    // Do not release reservations for uncertain server-side failures.
     if (paystackResponse.status >= 500) {
       console.error("Paystack initialization returned a server error.");
 
@@ -929,8 +918,6 @@ export async function POST(req: Request) {
             },
           });
 
-          // Compensate only if this request successfully cancelled
-          // the pending order.
           if (cancelled.count === 1) {
             await tx.payment.updateMany({
               where: {
@@ -948,10 +935,6 @@ export async function POST(req: Request) {
 
             for (const item of cartItems) {
               const offer = item.offer!;
-
-              // Restore inventory to the exact offer/store reservation.
-              // Do not require the store to remain active: restoration
-              // must still work if it was suspended after reservation.
               await tx.sellerOffer.updateMany({
                 where: {
                   id: offer.id,
@@ -963,7 +946,6 @@ export async function POST(req: Request) {
                 },
               });
 
-              // Release the flash-deal reservation.
               const dealId = itemPricing.get(item.id)?.flashDealId;
 
               if (dealId) {

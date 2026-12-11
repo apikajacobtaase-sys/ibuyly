@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "crypto";
 
 vi.mock("@/lib/auth", () => ({
@@ -31,13 +31,17 @@ const tokenHash = createHash("sha256")
   .digest("hex");
 
 const activeUser = {
+  id: "user-1",
   email: "seller@example.com",
   emailVerifiedAt: new Date(),
+  role: "CUSTOMER",
   isActive: true,
+  accountStatus: "ACTIVE",
   sellerProfile: null,
 };
 
 const validInvitation = {
+  id: "invitation-1",
   email: "seller@example.com",
   expiresAt: new Date(Date.now() + 60 * 60 * 1000),
   redeemedAt: null,
@@ -77,6 +81,15 @@ describe("Seller invitation validation security", () => {
     expect(db.user.findUnique).not.toHaveBeenCalled();
   });
 
+  it("rejects unavailable accounts", async () => {
+    vi.mocked(db.user.findUnique).mockResolvedValue(null);
+
+    const response = await GET(makeRequest());
+
+    expect(response.status).toBe(403);
+    expect(db.sellerInvitation.findUnique).not.toHaveBeenCalled();
+  });
+
   it("rejects inactive accounts", async () => {
     vi.mocked(db.user.findUnique).mockResolvedValue({
       ...activeUser,
@@ -88,19 +101,44 @@ describe("Seller invitation validation security", () => {
     expect(response.status).toBe(403);
     expect(db.sellerInvitation.findUnique).not.toHaveBeenCalled();
   });
-it("allows active accounts with unverified email addresses when invitation is valid", async () => {
-  vi.mocked(db.user.findUnique).mockResolvedValue({
-    ...activeUser,
-    emailVerifiedAt: null,
-  } as any);
 
-  const response = await GET(makeRequest());
-  const data = await response.json();
+  it("rejects accounts that are not ACTIVE", async () => {
+    vi.mocked(db.user.findUnique).mockResolvedValue({
+      ...activeUser,
+      accountStatus: "SUSPENDED",
+    } as any);
 
-  expect(response.status).toBe(200);
-  expect(data.valid).toBe(true);
-  expect(db.sellerInvitation.findUnique).toHaveBeenCalled();
-});
+    const response = await GET(makeRequest());
+
+    expect(response.status).toBe(403);
+    expect(db.sellerInvitation.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("rejects accounts that are not CUSTOMER", async () => {
+    vi.mocked(db.user.findUnique).mockResolvedValue({
+      ...activeUser,
+      role: "SELLER_OWNER",
+    } as any);
+
+    const response = await GET(makeRequest());
+
+    expect(response.status).toBe(403);
+    expect(db.sellerInvitation.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("allows active accounts with unverified email addresses when invitation is valid", async () => {
+    vi.mocked(db.user.findUnique).mockResolvedValue({
+      ...activeUser,
+      emailVerifiedAt: null,
+    } as any);
+
+    const response = await GET(makeRequest());
+    const data = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(data.valid).toBe(true);
+    expect(db.sellerInvitation.findUnique).toHaveBeenCalled();
+  });
 
   it("rejects existing seller accounts", async () => {
     vi.mocked(db.user.findUnique).mockResolvedValue({
@@ -111,6 +149,7 @@ it("allows active accounts with unverified email addresses when invitation is va
     const response = await GET(makeRequest());
 
     expect(response.status).toBe(409);
+    expect(db.sellerInvitation.findUnique).not.toHaveBeenCalled();
   });
 
   it("rejects malformed invitation tokens", async () => {
@@ -175,7 +214,7 @@ it("allows active accounts with unverified email addresses when invitation is va
     expect(response.status).toBe(400);
   });
 
- it("accepts a valid invitation for the account", async () => {
+  it("accepts a valid invitation for the account", async () => {
   const response = await GET(makeRequest());
   const data = await response.json();
 
@@ -184,6 +223,14 @@ it("allows active accounts with unverified email addresses when invitation is va
 
   expect(db.sellerInvitation.findUnique).toHaveBeenCalledWith({
     where: { tokenHash },
+    select: {
+      id: true,
+      email: true,
+      expiresAt: true,
+      redeemedAt: true,
+      revokedAt: true,
+      applicationId: true,
+    },
   });
 });
 });

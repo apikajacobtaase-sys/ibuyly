@@ -1,4 +1,4 @@
- import { db } from "@/lib/db";
+import { db } from "@/lib/db";
 import { authOptions } from "@/lib/auth";
 import { getServerSession } from "next-auth";
 import { NextResponse } from "next/server";
@@ -22,7 +22,13 @@ type PaystackResponse<T> = {
 };
 
 function jsonError(message: string, status: number) {
-  return NextResponse.json({ error: message }, { status });
+  return NextResponse.json(
+    { error: message },
+    {
+      status,
+      headers: { "Cache-Control": "no-store" },
+    }
+  );
 }
 
 export async function POST(
@@ -32,8 +38,8 @@ export async function POST(
   try {
     const session = await getServerSession(authOptions);
 
-    if (!session || session.user?.role !== "ADMIN") {
-      return jsonError("Unauthorized.", 403);
+    if (!session?.user?.id || session.user.role !== "SUPER_ADMIN") {
+      return jsonError("Unauthorized. Super Admin only.", 403);
     }
 
     const { id } = await params;
@@ -51,14 +57,22 @@ export async function POST(
     }
 
     if (operation.status === "SUCCEEDED") {
-      return NextResponse.json({
-        success: true,
-        status: "SUCCEEDED",
-        alreadyCompleted: true,
-      });
+      return NextResponse.json(
+        {
+          success: true,
+          status: "SUCCEEDED",
+          alreadyCompleted: true,
+        },
+        {
+          headers: { "Cache-Control": "no-store" },
+        }
+      );
     }
 
-    if (operation.status !== "REQUIRES_RECONCILIATION") {
+    if (
+      operation.status !== "PROCESSING" &&
+      operation.status !== "REQUIRES_RECONCILIATION"
+    ) {
       return jsonError(
         `Cannot reconcile refund from status ${operation.status}.`,
         409
@@ -121,11 +135,14 @@ export async function POST(
       return NextResponse.json(
         {
           success: false,
-          status: "REQUIRES_RECONCILIATION",
+          status: operation.status,
           message:
             "Paystack has not returned this refund yet. No new refund was submitted.",
         },
-        { status: 202 }
+        {
+          status: 202,
+          headers: { "Cache-Control": "no-store" },
+        }
       );
     }
 
@@ -142,6 +159,7 @@ export async function POST(
       !Number.isSafeInteger(refund.id) ||
       !Number.isSafeInteger(refund.transaction) ||
       !Number.isSafeInteger(refund.amount) ||
+      typeof refund.reference !== "string" ||
       typeof refund.currency !== "string" ||
       typeof refund.status !== "string"
     ) {
@@ -220,10 +238,11 @@ export async function POST(
       amount: refund.amount,
       currency: refund.currency,
     });
-    
+
     if (!("status" in result)) {
-  return jsonError(result.reason, 409);
-}
+      return jsonError(result.reason, 409);
+    }
+
     await db.auditLog.create({
       data: {
         userId: session.user.id,
@@ -239,12 +258,17 @@ export async function POST(
       },
     });
 
-    return NextResponse.json({
-      success: true,
-      operationId: operation.id,
-      status: result.status,
-      message: "Refund reconciliation completed.",
-    });
+    return NextResponse.json(
+      {
+        success: true,
+        operationId: operation.id,
+        status: result.status,
+        message: "Refund reconciliation completed.",
+      },
+      {
+        headers: { "Cache-Control": "no-store" },
+      }
+    );
   } catch (error) {
     console.error("[REFUND RECONCILIATION]", error);
 

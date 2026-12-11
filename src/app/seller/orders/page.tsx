@@ -356,7 +356,7 @@ await fetchOrders();
                   <div>
                     <p className="text-xs text-gray-500">Your Items Subtotal</p>
                     <p className="text-lg font-bold text-gray-900">
-                      GHâ‚µ {order.sellerSubtotal.toFixed(2)}
+                      GHS{order.sellerSubtotal.toFixed(2)}
                     </p>
                   </div>
                   <ChevronRight className="w-5 h-5 text-gray-400" />

@@ -6,6 +6,31 @@ import {
   resolveComparisonProducts,
 } from "@/lib/concierge-ai";
 
+const eligibleOfferWhere = {
+  status: "ACTIVE" as const,
+  stockQuantity: { gt: 0 },
+  store: {
+    isActive: true,
+    approvalStatus: "APPROVED" as const,
+    seller: {
+      isActive: true,
+      verificationStatus: "VERIFIED" as const,
+    },
+  },
+};
+
+const eligibleProductWhere = {
+  status: "ACTIVE" as const,
+  variants: {
+    some: {
+      isActive: true,
+      sellerOffers: {
+        some: eligibleOfferWhere,
+      },
+    },
+  },
+};
+
 export async function POST(req: Request) {
   try {
     const body = await req.json();
@@ -24,7 +49,6 @@ export async function POST(req: Request) {
         );
       }
 
-
       const stopWords = new Set([
         "compare", "between", "with", "and", "the", "for",
         "find", "best", "show", "me", "please", "want",
@@ -34,7 +58,7 @@ export async function POST(req: Request) {
         "purchase", "some", "any", "good", "suitable",
         "recommend", "recommendation", "that", "this",
         "my", "a", "an", "to", "in", "of", "is",
-        "can", "could", "help", "i", "for",
+        "can", "could", "help", "i",
       ]);
 
       const normalizedMessage = message.toLowerCase();
@@ -57,18 +81,19 @@ export async function POST(req: Request) {
           !/^\d+$/.test(word)
       );
 
-
       const termAliases: Record<string, string> = {
-  smartphones: "smartphone",
-  phones: "phone",
-  laptops: "laptop",
-  tablets: "tablet",
-  cameras: "camera",
-  headphones: "headphone",
-};
+        smartphones: "smartphone",
+        phones: "phone",
+        laptops: "laptop",
+        tablets: "tablet",
+        cameras: "camera",
+        headphones: "headphone",
+      };
 
+      const normalizedTerms = terms.map(
+        (term) => termAliases[term] ?? term
+      );
 
-      // Map common use cases to relevant product categories.
       const useCaseMappings: Record<string, string[]> = {
         programming: ["laptop", "computer", "desktop"],
         coding: ["laptop", "computer", "desktop"],
@@ -98,35 +123,28 @@ export async function POST(req: Request) {
         ),
       ];
 
+      // Only discover products with eligible, available offers.
       const candidates = await db.product.findMany({
-        where: { status: "ACTIVE" },
-      select: {
-  id: true,
-  title: true,
-  description: true,
-  images: {
-    select: {
-      url: true,
-    },
-    take: 1,
-  },
-  attributes: true,
-          semanticTags: true,
+        where: eligibleProductWhere,
+        include: {
           category: {
             select: {
               name: true,
               slug: true,
             },
           },
-          variants: {
-            where: { isActive: true },
+          images: {
             select: {
+              url: true,
+            },
+          },
+          variants: {
+            where: {
+              isActive: true,
+            },
+            include: {
               sellerOffers: {
-                where: {
-                  status: "ACTIVE",
-                  stockQuantity: { gt: 0 },
-                  seller: { isActive: true },
-                },
+                where: eligibleOfferWhere,
                 select: {
                   price: true,
                   stockQuantity: true,
@@ -135,8 +153,7 @@ export async function POST(req: Request) {
             },
           },
         },
-        orderBy: { createdAt: "desc" },
-        take: 300,
+        take: 200,
       });
 
       const searchableText = (value: unknown): string => {
@@ -166,7 +183,7 @@ export async function POST(req: Request) {
       const rankedCandidates = candidates
         .map((product) => {
           const title = product.title.toLowerCase();
-         const description = (product.description ?? "").toLowerCase();
+          const description = (product.description ?? "").toLowerCase();
           const category = product.category.name.toLowerCase();
           const tags = searchableText(product.semanticTags);
           const attributes = searchableText(product.attributes);
@@ -176,7 +193,7 @@ export async function POST(req: Request) {
 
           let score = 0;
 
-          for (const term of terms) {
+          for (const term of normalizedTerms) {
             if (title.includes(term)) score += 15;
             if (category.includes(term)) score += 12;
             if (tags.includes(term)) score += 9;
@@ -219,7 +236,7 @@ export async function POST(req: Request) {
         }
       );
 
-      // Build suggestions from real catalogue data.
+      // Build suggestions from eligible catalogue data.
       const suggestionPool =
         eligibleCandidates.length > 0
           ? eligibleCandidates
@@ -231,7 +248,11 @@ export async function POST(req: Request) {
           name: string;
           slug: string;
           productCount: number;
-          products: { id: string; title: string; price: number | null }[];
+          products: {
+            id: string;
+            title: string;
+            price: number | null;
+          }[];
         }
       >();
 
@@ -277,11 +298,14 @@ export async function POST(req: Request) {
           imageUrl: product.images?.[0]?.url ?? null,
           categoryName: product.category.name,
           categorySlug: product.category.slug,
-         price: product.variants
-  .flatMap((variant) =>
-    variant.sellerOffers.map((offer) => Number(offer.price))
-  )
-  .sort((a, b) => a - b)[0] ?? null,
+          price:
+            product.variants
+              .flatMap((variant) =>
+                variant.sellerOffers.map((offer) =>
+                  Number(offer.price)
+                )
+              )
+              .sort((a, b) => a - b)[0] ?? null,
         }));
 
       // Not enough products: return useful catalogue suggestions.
@@ -289,9 +313,10 @@ export async function POST(req: Request) {
         return NextResponse.json({
           products: [],
           criteria: [],
-          clarification: eligibleCandidates.length === 1
-            ? "I found one matching product. Here are some related products and categories you can explore."
-            : "I couldn't find enough exact matches, but here are some products and categories you might find useful.",
+          clarification:
+            eligibleCandidates.length === 1
+              ? "I found one matching product. Here are some related products and categories you can explore."
+              : "I couldn't find enough exact matches, but here are some products and categories you might find useful.",
           suggestedCategories,
           suggestedProducts,
         });
@@ -321,10 +346,14 @@ export async function POST(req: Request) {
         });
       } catch (error) {
         console.error("Product resolution error:", error);
-        resolved = { productIds: [], criteria: [], clarification: null };
+        resolved = {
+          productIds: [],
+          criteria: [],
+          clarification: null,
+        };
       }
 
-      // If AI cannot resolve the products, use actual ranked matches.
+      // Only accept IDs from the eligible candidate list.
       const resolvedIds = (resolved.productIds ?? []).filter(
         (id: string) =>
           eligibleCandidates.some(
@@ -332,33 +361,32 @@ export async function POST(req: Request) {
           )
       );
 
-      productIds = resolvedIds.length >= 2
-        ? resolvedIds.slice(0, 4)
-        : eligibleCandidates.slice(0, 4).map(
-            ({ product }) => product.id
-          );
+      productIds =
+        resolvedIds.length >= 2
+          ? resolvedIds.slice(0, 4)
+          : eligibleCandidates.slice(0, 4).map(
+              ({ product }) => product.id
+            );
 
       comparisonCriteria = resolved.criteria ?? [];
-
-
-
-
-
     }
 
-const hydrateOnly = body?.hydrateOnly === true;
-const minProducts = hydrateOnly ? 1 : 2;
+    const hydrateOnly = body?.hydrateOnly === true;
+    const minProducts = hydrateOnly ? 1 : 2;
 
-if (
-  !Array.isArray(productIds) ||
-  productIds.length < minProducts ||
-  productIds.length > 4 ||
-  !productIds.every(
-    (id: unknown) => typeof id === "string" && id.trim().length > 0
-  )
-) {
+    if (
+      !Array.isArray(productIds) ||
+      productIds.length < minProducts ||
+      productIds.length > 4 ||
+      !productIds.every(
+        (id: unknown) =>
+          typeof id === "string" && id.trim().length > 0
+      )
+    ) {
       return NextResponse.json(
-        { error: `Provide between ${minProducts} and 4 valid product IDs.` },
+        {
+          error: `Provide between ${minProducts} and 4 valid product IDs.`,
+        },
         { status: 400 }
       );
     }
@@ -369,30 +397,37 @@ if (
       ),
     ];
 
-   if (uniqueIds.length < minProducts) {
+    if (uniqueIds.length < minProducts) {
       return NextResponse.json(
-        { error: "Select at least 2 different products." },
+        {
+          error: `Select at least ${minProducts} different product${minProducts === 1 ? "" : "s"}.`,
+        },
         { status: 400 }
       );
     }
 
-    // Load complete comparison data
+    // Load only products that still have eligible offers.
     const records = await db.product.findMany({
       where: {
         id: { in: uniqueIds },
-        status: "ACTIVE",
+        ...eligibleProductWhere,
       },
       include: {
         variants: {
-          where: { isActive: true },
+          where: {
+            isActive: true,
+          },
           include: {
             sellerOffers: {
-              where: {
-                status: "ACTIVE",
-                stockQuantity: { gt: 0 },
-                seller: { isActive: true },
-              },
+              where: eligibleOfferWhere,
               include: {
+                store: {
+                  select: {
+                    id: true,
+                    name: true,
+                    logoUrl: true,
+                  },
+                },
                 seller: {
                   select: {
                     id: true,
@@ -415,7 +450,9 @@ if (
           },
         },
         images: {
-          where: { isPrimary: true },
+          where: {
+            isPrimary: true,
+          },
           take: 1,
         },
         category: {
@@ -472,38 +509,114 @@ if (
             slug: product.slug,
             description: product.description,
             imageUrl: product.images[0]?.url ?? null,
+
+            // Every eligible store offer.
+            offers: offers.map(({ offer, variant }) => ({
+              offerId: offer.id,
+              variantId: variant.id,
+              storeId: offer.store.id,
+              storeName: offer.store.name,
+              storeLogoUrl: offer.store.logoUrl,
+
+              sellerId: offer.seller.id,
+              sellerName: offer.store.name,
+              sellerVerified:
+                offer.seller.verificationStatus === "VERIFIED",
+
+              sellerTrustScore: offer.seller.trustMetric
+                ? Number(
+                    offer.seller.trustMetric.overallTrustScore
+                  )
+                : null,
+
+              sellerRating: offer.seller.trustMetric
+                ? Number(
+                    offer.seller.trustMetric.averageRating
+                  )
+                : null,
+
+              sellerFulfillmentRate: offer.seller.trustMetric
+                ? Number(
+                    offer.seller.trustMetric.fulfillmentRate
+                  )
+                : null,
+
+              sellerReturnRate: offer.seller.trustMetric
+                ? Number(
+                    offer.seller.trustMetric.returnRate
+                  )
+                : null,
+
+              sellerTotalOrders:
+                offer.seller.trustMetric?.totalOrders ?? 0,
+
+              price: Number(offer.price),
+
+              originalPrice: variant.compareAtPrice
+                ? Number(variant.compareAtPrice)
+                : null,
+
+              stockQuantity: offer.stockQuantity,
+              condition: offer.condition,
+              sellerSku: offer.sellerSku,
+              variantSku: variant.sku,
+              variantAttributes: variant.attributes ?? {},
+            })),
+
+            // Preserve existing cheapest-offer fields.
             price: best ? Number(best.offer.price) : null,
+
             compareAtPrice: best?.variant.compareAtPrice
               ? Number(best.variant.compareAtPrice)
               : null,
+
             stockQuantity: best?.offer.stockQuantity ?? 0,
             bestOfferId: best?.offer.id ?? null,
             bestVariantId: best?.variant.id ?? null,
+
             attributes: product.attributes ?? {},
-            sellerName: seller?.businessName ?? null,
-            sellerLogoUrl: seller?.logoUrl ?? null,
+
+            sellerName:
+              best?.offer.store.name ??
+              seller?.businessName ??
+              null,
+
+            sellerLogoUrl:
+              best?.offer.store.logoUrl ??
+              seller?.logoUrl ??
+              null,
+
             sellerId: seller?.id ?? null,
+
             sellerVerified:
               seller?.verificationStatus === "VERIFIED",
+
             sellerTrustScore: trust
               ? Number(trust.overallTrustScore)
               : null,
+
             sellerRating: trust
               ? Number(trust.averageRating)
               : null,
+
             sellerFulfillmentRate: trust
               ? Number(trust.fulfillmentRate)
               : null,
+
             sellerReturnRate: trust
               ? Number(trust.returnRate)
               : null,
+
             sellerTotalOrders: trust?.totalOrders ?? 0,
+
             categoryName: product.category.name,
             categorySlug: product.category.slug,
+
             avgRating:
               avgRating === null
                 ? null
                 : Math.round(avgRating * 10) / 10,
+
             reviewCount: product.reviews.length,
             createdAt: product.createdAt,
           },
@@ -515,7 +628,7 @@ if (
       .map((id) => productMap.get(id))
       .filter((product) => product !== undefined);
 
-       if (body?.includeAnalysis === true && !hydrateOnly) {
+    if (body?.includeAnalysis === true && !hydrateOnly) {
       if (products.length < 2) {
         return NextResponse.json({
           products,

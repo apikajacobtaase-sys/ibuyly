@@ -1,4 +1,3 @@
-// src/app/api/seller/invitation/validate/route.ts
 
 import { createHash } from "crypto";
 import { getServerSession } from "next-auth";
@@ -21,17 +20,34 @@ export async function GET(req: Request) {
     const user = await db.user.findUnique({
       where: { id: session.user.id },
       select: {
+        id: true,
         email: true,
+        role: true,
         isActive: true,
+        accountStatus: true,
         sellerProfile: {
           select: { id: true },
         },
       },
     });
 
-    if (!user || !user.isActive) {
+    if (
+      !user ||
+      !user.isActive ||
+      user.accountStatus !== "ACTIVE"
+    ) {
       return NextResponse.json(
         { valid: false, error: "Your account is unavailable." },
+        { status: 403 }
+      );
+    }
+
+    if (user.role !== "CUSTOMER") {
+      return NextResponse.json(
+        {
+          valid: false,
+          error: "Only existing customer accounts can use seller invitations.",
+        },
         { status: 403 }
       );
     }
@@ -45,41 +61,35 @@ export async function GET(req: Request) {
 
     const params = new URL(req.url).searchParams;
     const token = params.get("token");
-    const invitationId = params.get("invitationId");
 
-    if ((!token && !invitationId) || (token && invitationId)) {
+    // Invitation IDs are never accepted as authorization.
+    if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) {
       return NextResponse.json(
-        { valid: false, error: "Invalid invitation link." },
+        { valid: false, error: "A valid invitation token is required." },
         { status: 400 }
       );
     }
 
-    let invitation;
+    const tokenHash = createHash("sha256")
+      .update(token)
+      .digest("hex");
 
-    if (token) {
-      if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
-        return NextResponse.json(
-          { valid: false, error: "Invalid invitation link." },
-          { status: 400 }
-        );
-      }
-
-      const tokenHash = createHash("sha256")
-        .update(token)
-        .digest("hex");
-
-      invitation = await db.sellerInvitation.findUnique({
-        where: { tokenHash },
-      });
-    } else {
-      invitation = await db.sellerInvitation.findUnique({
-        where: { id: invitationId! },
-      });
-    }
+    const invitation = await db.sellerInvitation.findUnique({
+      where: { tokenHash },
+      select: {
+        id: true,
+        email: true,
+        expiresAt: true,
+        redeemedAt: true,
+        revokedAt: true,
+        applicationId: true,
+      },
+    });
 
     if (
       !invitation ||
-      invitation.email.toLowerCase().trim() !== user.email.toLowerCase().trim() ||
+      invitation.email.toLowerCase().trim() !==
+        user.email.toLowerCase().trim() ||
       invitation.redeemedAt ||
       invitation.revokedAt ||
       invitation.applicationId ||
@@ -88,7 +98,8 @@ export async function GET(req: Request) {
       return NextResponse.json(
         {
           valid: false,
-          error: "This invitation is invalid, expired, revoked, already used, or belongs to another email address.",
+          error:
+            "This invitation is invalid, expired, revoked, already used, or belongs to another email address.",
         },
         { status: 400 }
       );
@@ -97,7 +108,8 @@ export async function GET(req: Request) {
     return NextResponse.json(
       {
         valid: true,
-        message: "Your invitation is valid. You can proceed with your application.",
+        message:
+          "Your invitation is valid. You can proceed with your application.",
         expiresAt: invitation.expiresAt,
       },
       {
@@ -110,7 +122,10 @@ export async function GET(req: Request) {
     console.error("Seller invitation validation error:", error);
 
     return NextResponse.json(
-      { valid: false, error: "Unable to validate your invitation." },
+      {
+        valid: false,
+        error: "Unable to validate your invitation.",
+      },
       { status: 500 }
     );
   }

@@ -1,4 +1,5 @@
- import { db } from "@/lib/db";
+ import { randomUUID } from "node:crypto";
+import { db } from "@/lib/db";
 import { Prisma } from "@prisma/client";
 
 type ConfirmPaymentInput = {
@@ -7,21 +8,25 @@ type ConfirmPaymentInput = {
   paystackResponse: Prisma.InputJsonValue;
 };
 
-type SellerItem = {
+type CurrentItem = {
   id: string;
-  storeId: string | null;
+  storeId: string;
+  sellerId: string;
   grossCents: number;
   discountCents: number;
   netCents: number;
   commissionCents: number;
 };
 
-type SellerTotal = {
+type StoreTotal = {
+  storeId: string;
+  sellerId: string;
   commissionRate: number;
-  items: SellerItem[];
+  items: CurrentItem[];
   grossCents: number;
   discountCents: number;
   netCents: number;
+  commissionCents: number;
 };
 
 type LegacyReconciliationItem = {
@@ -47,6 +52,14 @@ function toCents(value: Prisma.Decimal): number {
   return cents;
 }
 
+function toMoney(cents: number): number {
+  if (!Number.isSafeInteger(cents)) {
+    throw new Error("Invalid monetary allocation.");
+  }
+
+  return cents / 100;
+}
+
 function allocateCents(
   items: { id: string; amountCents: number }[],
   totalCents: number
@@ -66,14 +79,17 @@ function allocateCents(
     !Number.isSafeInteger(denominator) ||
     denominator <= 0 ||
     totalCents < 0 ||
-    totalCents > denominator
+    totalCents > denominator ||
+    items.some(
+      (item) =>
+        !Number.isSafeInteger(item.amountCents) || item.amountCents < 0
+    )
   ) {
     throw new Error("Invalid proportional allocation.");
   }
 
   const shares = items.map((item) => {
-    const numerator =
-      BigInt(totalCents) * BigInt(item.amountCents);
+    const numerator = BigInt(totalCents) * BigInt(item.amountCents);
 
     return {
       id: item.id,
@@ -82,11 +98,7 @@ function allocateCents(
     };
   });
 
-  const allocated = shares.reduce(
-    (sum, share) => sum + share.amount,
-    0
-  );
-
+  const allocated = shares.reduce((sum, share) => sum + share.amount, 0);
   const remaining = totalCents - allocated;
 
   shares.sort((a, b) => {
@@ -96,13 +108,16 @@ function allocateCents(
   });
 
   shares.forEach((share, index) => {
-    allocations.set(
-      share.id,
-      share.amount + (index < remaining ? 1 : 0)
-    );
+    allocations.set(share.id, share.amount + (index < remaining ? 1 : 0));
   });
 
   return allocations;
+}
+
+function validateCommissionRate(rate: number, label: string): void {
+  if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
+    throw new Error(`Invalid commission rate for ${label}.`);
+  }
 }
 
 export async function confirmSuccessfulPayment({
@@ -112,9 +127,7 @@ export async function confirmSuccessfulPayment({
 }: ConfirmPaymentInput): Promise<{ claimed: boolean; orderId: string }> {
   return db.$transaction(async (tx) => {
     const order = await tx.order.findUnique({
-      where: {
-        paymentReference: reference,
-      },
+      where: { paymentReference: reference },
       include: {
         payment: true,
         discountCode: true,
@@ -124,9 +137,8 @@ export async function confirmSuccessfulPayment({
               include: {
                 seller: true,
                 store: {
-                  select: {
-                    id: true,
-                    sellerId: true,
+                  include: {
+                    settlementAccount: true,
                   },
                 },
               },
@@ -137,6 +149,7 @@ export async function confirmSuccessfulPayment({
                   select: {
                     id: true,
                     sellerId: true,
+                    status: true,
                   },
                 },
               },
@@ -151,16 +164,10 @@ export async function confirmSuccessfulPayment({
     }
 
     if (order.payment.status === "SUCCESSFUL") {
-      return {
-        claimed: false,
-        orderId: order.id,
-      };
+      return { claimed: false, orderId: order.id };
     }
 
-    if (
-      order.payment.status !== "PENDING" ||
-      order.status !== "PENDING"
-    ) {
+    if (order.payment.status !== "PENDING" || order.status !== "PENDING") {
       throw new Error(
         `Order ${order.id} or its payment is no longer pending.`
       );
@@ -174,8 +181,21 @@ export async function confirmSuccessfulPayment({
       throw new Error(`Order ${order.id} has no items.`);
     }
 
-    const sellerTotals = new Map<string, SellerTotal>();
+    const platformSettings = await tx.platformSettings.findUnique({
+      where: { id: "platform" },
+      select: { defaultCommissionRate: true },
+    });
 
+    if (!platformSettings) {
+      throw new Error("Platform commission settings were not found.");
+    }
+
+    const defaultCommissionRate =
+      platformSettings.defaultCommissionRate.toNumber();
+
+    validateCommissionRate(defaultCommissionRate, "platform default");
+
+    const storeTotals = new Map<string, StoreTotal>();
     const legacyReconciliationItems: LegacyReconciliationItem[] = [];
 
     let totalDiscountCents = 0;
@@ -188,23 +208,37 @@ export async function confirmSuccessfulPayment({
         Boolean(item.sellerId) &&
         item.variant.product.sellerId === item.sellerId;
 
+      const offer = item.offer;
+      const store = offer?.store;
+      const seller = offer?.seller;
+
       const isCurrentItem =
         Boolean(item.sellerId) &&
         Boolean(item.offerId) &&
-        Boolean(item.offer) &&
-        item.offer?.id === item.offerId &&
-        item.offer?.sellerId === item.sellerId &&
-        item.offer?.seller.id === item.sellerId &&
-        item.offer?.variantId === item.variantId &&
-        Boolean(item.offer?.store) &&
-        item.offer?.store.sellerId === item.sellerId &&
-        (
-         item.storeId === item.offer?.store.id
-        );
+        Boolean(offer) &&
+        offer?.id === item.offerId &&
+        offer?.sellerId === item.sellerId &&
+        seller?.id === item.sellerId &&
+        offer?.variantId === item.variantId &&
+        Boolean(store) &&
+        store?.sellerId === item.sellerId &&
+        item.storeId === store?.id &&
+        // Product and variant eligibility
+        item.variant.isActive &&
+        item.variant.product.status === "ACTIVE" &&
+        item.variant.product.sellerId === item.sellerId &&
+        // Offer eligibility
+        offer?.status === "ACTIVE" &&
+        // Store eligibility
+        store?.isActive === true &&
+        store?.approvalStatus === "APPROVED" &&
+        // Seller eligibility
+        seller?.isActive === true &&
+        seller?.verificationStatus === "VERIFIED";
 
       if (!isLegacyItem && !isCurrentItem) {
         throw new Error(
-          `Seller ownership validation failed for item ${item.id}.`
+          `Product, variant, offer, store or seller eligibility validation failed for order item ${item.id}.`
         );
       }
 
@@ -235,10 +269,8 @@ export async function confirmSuccessfulPayment({
 
       if (
         discountCents > 0 &&
-        (
-          !order.discountCode ||
-          order.discountCode.sellerId !== item.sellerId
-        )
+        (!order.discountCode ||
+          order.discountCode.sellerId !== item.sellerId)
       ) {
         throw new Error(
           `Discount ownership validation failed for item ${item.id}.`
@@ -252,15 +284,12 @@ export async function confirmSuccessfulPayment({
       }
 
       const netCents = grossCents - discountCents;
-
       merchandiseNetCents += netCents;
 
       if (!Number.isSafeInteger(merchandiseNetCents)) {
         throw new Error("Invalid aggregated merchandise amount.");
       }
 
-      // Legacy items are confirmed but excluded from commission
-      // and seller financial records until historical reconciliation.
       if (isLegacyItem) {
         legacyReconciliationItems.push({
           itemId: item.id,
@@ -272,53 +301,56 @@ export async function confirmSuccessfulPayment({
         continue;
       }
 
-      if (!item.offer) {
-        throw new Error(
-          `Seller offer missing for item ${item.id}.`
-        );
+      if (!store) {
+        throw new Error(`Store attribution missing for item ${item.id}.`);
       }
 
       const commissionRate =
-        item.offer.seller.commissionRate.toNumber();
+        store.commissionRateOverride?.toNumber() ??
+        defaultCommissionRate;
 
-      if (
-        !Number.isFinite(commissionRate) ||
-        commissionRate < 0 ||
-        commissionRate > 100
-      ) {
-        throw new Error(
-          `Invalid commission rate for seller ${item.sellerId}.`
-        );
-      }
+      validateCommissionRate(commissionRate, `store ${store.id}`);
 
-      let seller = sellerTotals.get(item.sellerId);
+      let storeTotal = storeTotals.get(store.id);
 
-      if (!seller) {
-        seller = {
+      if (!storeTotal) {
+        storeTotal = {
+          storeId: store.id,
+          sellerId: item.sellerId,
           commissionRate,
           items: [],
           grossCents: 0,
           discountCents: 0,
           netCents: 0,
+          commissionCents: 0,
         };
 
-        sellerTotals.set(item.sellerId, seller);
-      } else if (seller.commissionRate !== commissionRate) {
+        storeTotals.set(store.id, storeTotal);
+      } else if (
+        storeTotal.sellerId !== item.sellerId ||
+        storeTotal.commissionRate !== commissionRate
+      ) {
         throw new Error(
-          `Inconsistent commission rate for seller ${item.sellerId}.`
+          `Inconsistent seller or commission configuration for store ${store.id}.`
         );
       }
 
-      seller.grossCents += grossCents;
-      seller.discountCents += discountCents;
-      seller.netCents += netCents;
+      storeTotal.grossCents += grossCents;
+      storeTotal.discountCents += discountCents;
+      storeTotal.netCents += netCents;
 
-      seller.items.push({
+      if (
+        !Number.isSafeInteger(storeTotal.grossCents) ||
+        !Number.isSafeInteger(storeTotal.discountCents) ||
+        !Number.isSafeInteger(storeTotal.netCents)
+      ) {
+        throw new Error(`Invalid aggregated amounts for store ${store.id}.`);
+      }
+
+      storeTotal.items.push({
         id: item.id,
-
-        // The exact Store comes from the validated SellerOffer.
-        storeId: item.offer.store.id,
-
+        storeId: store.id,
+        sellerId: item.sellerId,
         grossCents,
         discountCents,
         netCents,
@@ -326,7 +358,6 @@ export async function confirmSuccessfulPayment({
       });
     }
 
-    // Validate order discount allocation.
     if (totalDiscountCents !== toCents(order.discountAmount)) {
       throw new Error(
         `Order ${order.id} discount allocation does not reconcile.`
@@ -339,7 +370,6 @@ export async function confirmSuccessfulPayment({
       );
     }
 
-    // Reconcile all items, including legacy items.
     const expectedTotalCents =
       merchandiseNetCents + toCents(order.deliveryFee);
 
@@ -352,52 +382,51 @@ export async function confirmSuccessfulPayment({
       );
     }
 
-    // Calculate commissions only for current Store-attributed items.
-    for (const [sellerId, seller] of sellerTotals) {
+    for (const storeTotal of storeTotals.values()) {
       const commissionCents = Math.round(
-        (seller.netCents * seller.commissionRate) / 100
+        (storeTotal.netCents * storeTotal.commissionRate) / 100
       );
 
       if (
         !Number.isSafeInteger(commissionCents) ||
         commissionCents < 0 ||
-        commissionCents > seller.netCents
+        commissionCents > storeTotal.netCents
       ) {
         throw new Error(
-          `Invalid commission for seller ${sellerId}.`
+          `Invalid commission for store ${storeTotal.storeId}.`
         );
       }
 
+      storeTotal.commissionCents = commissionCents;
+
       const allocations = allocateCents(
-        seller.items.map((item) => ({
+        storeTotal.items.map((item) => ({
           id: item.id,
           amountCents: item.netCents,
         })),
         commissionCents
       );
 
-      for (const item of seller.items) {
+      for (const item of storeTotal.items) {
         item.commissionCents = allocations.get(item.id) ?? 0;
       }
 
-      const allocatedCommission = seller.items.reduce(
+      const allocatedCommission = storeTotal.items.reduce(
         (sum, item) => sum + item.commissionCents,
         0
       );
 
       if (allocatedCommission !== commissionCents) {
         throw new Error(
-          `Commission allocation failed for seller ${sellerId}.`
+          `Commission allocation failed for store ${storeTotal.storeId}.`
         );
       }
     }
 
-    // Build payment metadata, including legacy reconciliation details.
     const paymentMetadata: Prisma.InputJsonObject = {
       paystackResponse,
       verifiedAt: new Date().toISOString(),
       verifiedVia,
-
       ...(legacyReconciliationItems.length > 0
         ? {
             legacyReconciliation: {
@@ -425,7 +454,6 @@ export async function confirmSuccessfulPayment({
         : {}),
     };
 
-    // Atomically claim the payment.
     const claim = await tx.payment.updateMany({
       where: {
         orderId: order.id,
@@ -439,47 +467,32 @@ export async function confirmSuccessfulPayment({
     });
 
     if (claim.count !== 1) {
-      return {
-        claimed: false,
-        orderId: order.id,
-      };
+      return { claimed: false, orderId: order.id };
     }
 
-    // Confirm the order.
     const orderUpdate = await tx.order.updateMany({
       where: {
         id: order.id,
         status: "PENDING",
       },
-      data: {
-        status: "CONFIRMED",
-      },
+      data: { status: "CONFIRMED" },
     });
 
     if (orderUpdate.count !== 1) {
-      throw new Error(
-        `Could not confirm order ${order.id}.`
-      );
+      throw new Error(`Could not confirm order ${order.id}.`);
     }
 
-    // Convert flash-deal reservations into completed sales.
     for (const item of order.items) {
       if (!item.flashDealId) continue;
 
       const dealUpdate = await tx.flashDeal.updateMany({
         where: {
           id: item.flashDealId,
-          reservedQuantity: {
-            gte: item.quantity,
-          },
+          reservedQuantity: { gte: item.quantity },
         },
         data: {
-          reservedQuantity: {
-            decrement: item.quantity,
-          },
-          soldQuantity: {
-            increment: item.quantity,
-          },
+          reservedQuantity: { decrement: item.quantity },
+          soldQuantity: { increment: item.quantity },
         },
       });
 
@@ -490,104 +503,118 @@ export async function confirmSuccessfulPayment({
       }
     }
 
-    // Persist item-level commission amounts for current items only.
-    for (const seller of sellerTotals.values()) {
-      for (const item of seller.items) {
+    const orderLabel = `Order #${order.id.slice(-8).toUpperCase()}`;
+
+    for (const storeTotal of storeTotals.values()) {
+      for (const item of storeTotal.items) {
         await tx.orderItem.update({
-          where: {
-            id: item.id,
-          },
-          data: {
-            commissionAmount: item.commissionCents / 100,
-          },
+          where: { id: item.id },
+          data: { commissionAmount: toMoney(item.commissionCents) },
         });
       }
     }
 
-    // Create Store-attributed financial records for current items only.
-    for (const [sellerId, seller] of sellerTotals) {
-      const orderLabel = `Order #${order.id
-        .slice(-8)
-        .toUpperCase()}`;
+    for (const storeTotal of storeTotals.values()) {
+      const account = order.items.find(
+        (item) => item.offer?.store?.id === storeTotal.storeId
+      )?.offer?.store?.settlementAccount;
 
-      const storeGroups = new Map<string, SellerItem[]>();
+      const accountIsTransferReady = Boolean(
+        account &&
+          account.status === "ACTIVE" &&
+          account.verifiedAt &&
+          account.paystackRecipientCode
+      );
 
-      for (const item of seller.items) {
-        const storeId = item.storeId;
+      const settlement = await tx.storeSettlement.create({
+        data: {
+          storeId: storeTotal.storeId,
+          orderId: order.id,
+          sellerId: storeTotal.sellerId,
+          accountId: accountIsTransferReady ? account!.id : null,
+          currency: order.payment.currency,
+          grossAmount: toMoney(storeTotal.netCents),
+          commissionRate: storeTotal.commissionRate,
+          commissionAmount: toMoney(storeTotal.commissionCents),
+          netAmount: toMoney(
+            storeTotal.netCents - storeTotal.commissionCents
+          ),
+          status: "PENDING",
+          provider: accountIsTransferReady ? account!.provider : null,
+          recipientCode: accountIsTransferReady
+            ? account!.paystackRecipientCode
+            : null,
+          recipientName: accountIsTransferReady
+            ? account!.accountName
+            : null,
+          recipientAccountLast4: accountIsTransferReady
+            ? account!.accountNumberLast4
+            : null,
+          idempotencyKey: randomUUID(),
+        },
+      });
 
-        if (!storeId) {
-          throw new Error(
-            `Store attribution missing for current order item ${item.id}.`
-          );
-        }
+      await tx.settlementEvent.create({
+        data: {
+          settlementId: settlement.id,
+          eventType: "CREATED",
+          description:
+            "Settlement obligation created after payment confirmation.",
+          metadata: {
+            orderId: order.id,
+            storeId: storeTotal.storeId,
+            grossAmount: toMoney(storeTotal.netCents),
+            commissionRate: storeTotal.commissionRate,
+            commissionAmount: toMoney(storeTotal.commissionCents),
+            netAmount: toMoney(
+              storeTotal.netCents - storeTotal.commissionCents
+            ),
+            walletReady: accountIsTransferReady,
+          },
+        },
+      });
 
-        const group = storeGroups.get(storeId) ?? [];
+      await tx.sellerFinancialRecord.create({
+        data: {
+          sellerId: storeTotal.sellerId,
+          storeId: storeTotal.storeId,
+          orderId: order.id,
+          type: "SALE",
+          amount: toMoney(storeTotal.grossCents),
+          currency: order.payment.currency,
+          description: `${orderLabel} - Gross sale`,
+        },
+      });
 
-        group.push(item);
-        storeGroups.set(storeId, group);
-      }
-
-      for (const [storeId, items] of storeGroups) {
-        const grossCents = items.reduce(
-          (sum, item) => sum + item.grossCents,
-          0
-        );
-
-        const discountCents = items.reduce(
-          (sum, item) => sum + item.discountCents,
-          0
-        );
-
-        const commissionCents = items.reduce(
-          (sum, item) => sum + item.commissionCents,
-          0
-        );
-
+      if (storeTotal.discountCents > 0) {
         await tx.sellerFinancialRecord.create({
           data: {
-            sellerId,
-            storeId,
+            sellerId: storeTotal.sellerId,
+            storeId: storeTotal.storeId,
             orderId: order.id,
-            type: "SALE",
-            amount: grossCents / 100,
+            type: "DISCOUNT",
+            amount: -toMoney(storeTotal.discountCents),
             currency: order.payment.currency,
-            description: `${orderLabel} - Gross sale`,
+            description: `${orderLabel} - Seller-funded discount`,
           },
         });
+      }
 
-        if (discountCents > 0) {
-          await tx.sellerFinancialRecord.create({
-            data: {
-              sellerId,
-              storeId,
-              orderId: order.id,
-              type: "DISCOUNT",
-              amount: -discountCents / 100,
-              currency: order.payment.currency,
-              description: `${orderLabel} - Seller-funded discount`,
-            },
-          });
-        }
-
-        if (commissionCents > 0) {
-          await tx.sellerFinancialRecord.create({
-            data: {
-              sellerId,
-              storeId,
-              orderId: order.id,
-              type: "FEE",
-              amount: -commissionCents / 100,
-              currency: order.payment.currency,
-              description: `Platform commission (${seller.commissionRate}%)`,
-            },
-          });
-        }
+      if (storeTotal.commissionCents > 0) {
+        await tx.sellerFinancialRecord.create({
+          data: {
+            sellerId: storeTotal.sellerId,
+            storeId: storeTotal.storeId,
+            orderId: order.id,
+            type: "FEE",
+            amount: -toMoney(storeTotal.commissionCents),
+            currency: order.payment.currency,
+            description: `Platform commission (${storeTotal.commissionRate}%)`,
+          },
+        });
       }
     }
 
-    return {
-      claimed: true,
-      orderId: order.id,
-    };
+    return { claimed: true, orderId: order.id };
   });
 }

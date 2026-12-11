@@ -100,80 +100,61 @@ export async function authorizeSeller(
     return denied("Your account is inactive or unavailable.", 403);
   }
 
+  // Retrieve every active store the user is authorized to access.
+  const eligibleStores = await db.store.findMany({
+    where: {
+      isActive: true,
+      seller: {
+        isActive: true,
+        verificationStatus: "VERIFIED",
+        ...(requestedSellerId ? { id: requestedSellerId } : {}),
+      },
+      OR: [
+        {
+          seller: {
+            userId,
+          },
+        },
+        {
+          memberships: {
+            some: {
+              userId,
+              isActive: true,
+            },
+          },
+        },
+      ],
+    },
+    select: {
+      id: true,
+      sellerId: true,
+      seller: {
+        select: {
+          userId: true,
+        },
+      },
+    },
+    orderBy: {
+      createdAt: "asc",
+    },
+  });
+
+  if (eligibleStores.length === 0) {
+    return denied("No approved store access.", 403);
+  }
+
   const cookieStore = await cookies();
   const selectedStoreId = cookieStore.get(ACTIVE_STORE_COOKIE)?.value;
 
-  let store;
+  // Keep the selected store if it is still accessible.
+  // Otherwise, recover using the user's eligible stores.
+  const selectedStore = selectedStoreId
+    ? eligibleStores.find((store) => store.id === selectedStoreId)
+    : undefined;
 
-  if (selectedStoreId) {
-    store = await db.store.findFirst({
-      where: {
-        id: selectedStoreId,
-        isActive: true,
-        seller: {
-          isActive: true,
-          verificationStatus: "VERIFIED",
-          ...(requestedSellerId ? { id: requestedSellerId } : {}),
-        },
-      },
-      select: {
-        id: true,
-        sellerId: true,
-        seller: {
-          select: {
-            userId: true,
-          },
-        },
-      },
-    });
+  let store = selectedStore;
 
-    if (!store) {
-      return denied("The selected store is unavailable.", 403);
-    }
-  } else {
-    const eligibleStores = await db.store.findMany({
-      where: {
-        isActive: true,
-        seller: {
-          isActive: true,
-          verificationStatus: "VERIFIED",
-          ...(requestedSellerId ? { id: requestedSellerId } : {}),
-        },
-        OR: [
-          {
-            seller: {
-              userId,
-            },
-          },
-          {
-            memberships: {
-              some: {
-                userId,
-                isActive: true,
-              },
-            },
-          },
-        ],
-      },
-      select: {
-        id: true,
-        sellerId: true,
-        seller: {
-          select: {
-            userId: true,
-          },
-        },
-      },
-      orderBy: {
-        createdAt: "asc",
-      },
-      take: 2,
-    });
-
-    if (eligibleStores.length === 0) {
-      return denied("No approved store access.", 403);
-    }
-
+  if (!store) {
     if (eligibleStores.length > 1) {
       return {
         authorized: false,
@@ -342,5 +323,66 @@ export async function authorizeStoreSelection(
     storeId: store.id,
     isOwner: false,
     permissions: storeMembership,
+  };
+}
+
+export async function authorizeSellerOwner() {
+  const session = await getServerSession(authOptions);
+  const userId = session?.user?.id;
+
+  if (!userId) {
+    return {
+      authorized: false as const,
+      response: NextResponse.json(
+        { error: "Authentication required" },
+        { status: 401 }
+      ),
+    };
+  }
+
+  const user = await db.user.findUnique({
+    where: { id: userId },
+    select: {
+      isActive: true,
+      accountStatus: true,
+    },
+  });
+
+  if (!user || !user.isActive || user.accountStatus !== "ACTIVE") {
+    return {
+      authorized: false as const,
+      response: NextResponse.json(
+        { error: "Your account is inactive or unavailable." },
+        { status: 403 }
+      ),
+    };
+  }
+
+  const seller = await db.sellerProfile.findFirst({
+    where: {
+      userId,
+      isActive: true,
+      verificationStatus: "VERIFIED",
+    },
+    select: {
+      id: true,
+    },
+  });
+
+  if (!seller) {
+    return {
+      authorized: false as const,
+      response: NextResponse.json(
+        { error: "An approved seller profile is required." },
+        { status: 403 }
+      ),
+    };
+  }
+
+  return {
+    authorized: true as const,
+    userId,
+    sellerId: seller.id,
+    isOwner: true as const,
   };
 }

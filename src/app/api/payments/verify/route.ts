@@ -1,4 +1,4 @@
- import { db } from "@/lib/db";
+import { db } from "@/lib/db";
 import { Prisma } from "@prisma/client";
 import { NextResponse } from "next/server";
 import { confirmSuccessfulPayment } from "@/lib/payments/confirm-successful-payment";

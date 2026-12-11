@@ -3,6 +3,19 @@ import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import { NextResponse } from "next/server";
 
+const eligibleOfferWhere = {
+  status: "ACTIVE" as const,
+  stockQuantity: { gt: 0 },
+  store: {
+    isActive: true,
+    approvalStatus: "APPROVED" as const,
+    seller: {
+      isActive: true,
+      verificationStatus: "VERIFIED" as const,
+    },
+  },
+};
+
 export async function GET() {
   try {
     const session = await getServerSession(authOptions);
@@ -12,7 +25,12 @@ export async function GET() {
     }
 
     const wishlist = await db.wishlist.findMany({
-      where: { userId: session.user.id },
+      where: {
+        userId: session.user.id,
+        product: {
+          status: "ACTIVE",
+        },
+      },
       include: {
         product: {
           select: {
@@ -30,19 +48,13 @@ export async function GET() {
               where: {
                 isActive: true,
                 sellerOffers: {
-                  some: {
-                    status: "ACTIVE",
-                    stockQuantity: { gt: 0 },
-                  },
+                  some: eligibleOfferWhere,
                 },
               },
               take: 1,
               include: {
                 sellerOffers: {
-                  where: {
-                    status: "ACTIVE",
-                    stockQuantity: { gt: 0 },
-                  },
+                  where: eligibleOfferWhere,
                   orderBy: { price: "asc" },
                   take: 1,
                   include: {
@@ -75,7 +87,8 @@ export async function GET() {
         variantId: offer ? variant.id : null,
         offerId: offer?.id ?? null,
         sellerId: offer?.seller.id ?? null,
-        sellerName: offer?.seller.businessName ?? "No seller available",
+        sellerName:
+          offer?.seller.businessName ?? "No seller available",
         price: offer ? Number(offer.price) : 0,
         stockQuantity: offer?.stockQuantity ?? 0,
         inStock: Boolean(offer && offer.stockQuantity > 0),
@@ -114,8 +127,11 @@ export async function POST(req: Request) {
       );
     }
 
-    const product = await db.product.findUnique({
-      where: { id: productId },
+    const product = await db.product.findFirst({
+      where: {
+        id: productId.trim(),
+        status: "ACTIVE",
+      },
       select: { id: true },
     });
 
@@ -130,13 +146,13 @@ export async function POST(req: Request) {
       where: {
         userId_productId: {
           userId: session.user.id,
-          productId,
+          productId: product.id,
         },
       },
       update: {},
       create: {
         userId: session.user.id,
-        productId,
+        productId: product.id,
       },
     });
 

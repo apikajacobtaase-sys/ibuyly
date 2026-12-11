@@ -1,4 +1,4 @@
- import { db } from "@/lib/db";
+import { db } from "@/lib/db";
 import { authOptions } from "@/lib/auth";
 import { authorizeSeller } from "@/lib/seller-auth";
 import { getServerSession } from "next-auth";
@@ -21,6 +21,16 @@ const RESERVED_REFUND_STATUSES: RefundOperationStatus[] = [
   "REQUIRES_RECONCILIATION",
 ];
 
+function jsonError(message: string, status: number) {
+  return NextResponse.json(
+    { error: message },
+    {
+      status,
+      headers: { "Cache-Control": "no-store" },
+    }
+  );
+}
+
 export async function POST(req: Request) {
   try {
     const session = await getServerSession(authOptions);
@@ -28,7 +38,7 @@ export async function POST(req: Request) {
     const role = session?.user?.role;
 
     if (!userId) {
-      return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+      return jsonError("Authentication required.", 401);
     }
 
     let sellerId: string | null = null;
@@ -36,25 +46,53 @@ export async function POST(req: Request) {
     if (role === "SELLER_OWNER" || role === "SELLER_STAFF") {
       const access = await authorizeSeller("manage_orders");
 
-      if (!access.authorized) return access.response;
+      if (!access.authorized) {
+        return access.response;
+      }
 
       sellerId = access.sellerId;
-    } else if (role !== "ADMIN" && role !== "SUPER_ADMIN") {
-      return NextResponse.json({ error: "Unauthorized." }, { status: 403 });
+    } else if (
+      role !== "CUSTOMER" &&
+      role !== "ADMIN" &&
+      role !== "SUPER_ADMIN"
+    ) {
+      return jsonError("Unauthorized.", 403);
     }
 
-    const body = await req.json();
-    const orderItemId = typeof body.orderItemId === "string" ? body.orderItemId.trim() : "";
-    const quantity = Number(body.quantity);
-    const reason = typeof body.reason === "string" ? body.reason.trim().toUpperCase() : "";
+    let body: unknown;
+
+    try {
+      body = await req.json();
+    } catch {
+      return jsonError("Invalid JSON request body.", 400);
+    }
+
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return jsonError("Invalid request body.", 400);
+    }
+
+    const data = body as Record<string, unknown>;
+
+    const orderItemId =
+      typeof data.orderItemId === "string"
+        ? data.orderItemId.trim()
+        : "";
+
+    const quantity = data.quantity;
+
+    const reason =
+      typeof data.reason === "string"
+        ? data.reason.trim().toUpperCase()
+        : "";
 
     if (
       !orderItemId ||
+      typeof quantity !== "number" ||
       !Number.isSafeInteger(quantity) ||
       quantity <= 0 ||
       !RETURN_REASONS.includes(reason as typeof RETURN_REASONS[number])
     ) {
-      return NextResponse.json({ error: "Invalid return request." }, { status: 400 });
+      return jsonError("Invalid return request.", 400);
     }
 
     const initialItem = await db.orderItem.findUnique({
@@ -63,7 +101,7 @@ export async function POST(req: Request) {
     });
 
     if (!initialItem) {
-      return NextResponse.json({ error: "Order item not found." }, { status: 404 });
+      return jsonError("Order item not found.", 404);
     }
 
     const result = await db.$transaction(async (tx) => {
@@ -75,11 +113,22 @@ export async function POST(req: Request) {
 
       const item = await tx.orderItem.findUnique({
         where: { id: orderItemId },
-        include: { returns: true },
+        include: {
+          returns: true,
+          order: {
+            select: {
+              userId: true,
+            },
+          },
+        },
       });
 
       if (!item || item.orderId !== initialItem.orderId) {
         throw new Error("ORDER_ITEM_NOT_FOUND");
+      }
+
+      if (role === "CUSTOMER" && item.order.userId !== userId) {
+        throw new Error("ORDER_ACCESS_DENIED");
       }
 
       if (sellerId && item.sellerId !== sellerId) {
@@ -104,7 +153,9 @@ export async function POST(req: Request) {
             status: { in: RESERVED_REFUND_STATUSES },
           },
         },
-        select: { refundedQuantity: true },
+        select: {
+          refundedQuantity: true,
+        },
       });
 
       const refundedQuantity = previousRefunds.reduce(
@@ -113,7 +164,11 @@ export async function POST(req: Request) {
       );
 
       const reservedReturns = item.returns
-        .filter((record) => record.status !== "REJECTED" && !record.refundOperationId)
+        .filter(
+          (record) =>
+            record.status !== "REJECTED" &&
+            !record.refundOperationId
+        )
         .reduce((sum, record) => sum + record.quantity, 0);
 
       const availableQuantity =
@@ -123,7 +178,7 @@ export async function POST(req: Request) {
         throw new Error("INSUFFICIENT_RETURN_QUANTITY");
       }
 
-      return tx.return.create({
+      const returnRequest = await tx.return.create({
         data: {
           orderId: item.orderId,
           orderItemId: item.id,
@@ -133,31 +188,74 @@ export async function POST(req: Request) {
           status: "REQUESTED",
         },
       });
+
+      await tx.auditLog.create({
+        data: {
+          userId,
+          action: "RETURN_REQUESTED",
+          resourceType: "Return",
+          resourceId: returnRequest.id,
+          metadata: {
+            orderId: item.orderId,
+            orderItemId: item.id,
+            quantity,
+            reason,
+            submittedByRole: role,
+          },
+        },
+      });
+
+      return returnRequest;
     });
 
-    return NextResponse.json({
-      success: true,
-      message: "Return request submitted successfully.",
-      return: result,
-    }, { status: 201 });
-
+    return NextResponse.json(
+      {
+        success: true,
+        message: "Return request submitted successfully.",
+        return: result,
+      },
+      {
+        status: 201,
+        headers: { "Cache-Control": "no-store" },
+      }
+    );
   } catch (error) {
     const messages: Record<string, { message: string; status: number }> = {
-      ORDER_ITEM_NOT_FOUND: { message: "Order item not found.", status: 404 },
-      SELLER_ACCESS_DENIED: { message: "You can only submit returns for your own store's orders.", status: 403 },
-      ITEM_NOT_DELIVERED: { message: "Only delivered items can be returned.", status: 400 },
-      RETURN_WINDOW_EXPIRED: { message: "The 7-day return window has expired.", status: 400 },
-      INSUFFICIENT_RETURN_QUANTITY: { message: "The requested quantity is unavailable for return.", status: 400 },
+      ORDER_ITEM_NOT_FOUND: {
+        message: "Order item not found.",
+        status: 404,
+      },
+      ORDER_ACCESS_DENIED: {
+        message: "You can only request returns for your own orders.",
+        status: 403,
+      },
+      SELLER_ACCESS_DENIED: {
+        message: "You can only submit returns for your own store's orders.",
+        status: 403,
+      },
+      ITEM_NOT_DELIVERED: {
+        message: "Only delivered items can be returned.",
+        status: 400,
+      },
+      RETURN_WINDOW_EXPIRED: {
+        message: "The 7-day return window has expired.",
+        status: 400,
+      },
+      INSUFFICIENT_RETURN_QUANTITY: {
+        message: "The requested quantity is unavailable for return.",
+        status: 400,
+      },
     };
 
     const key = error instanceof Error ? error.message : "";
     const known = messages[key];
 
     if (known) {
-      return NextResponse.json({ error: known.message }, { status: known.status });
+      return jsonError(known.message, known.status);
     }
 
     console.error("Return request error:", error);
-    return NextResponse.json({ error: "Unable to submit return request." }, { status: 500 });
+
+    return jsonError("Unable to submit return request.", 500);
   }
 }

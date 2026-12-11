@@ -14,6 +14,7 @@ type PaystackEventData = {
   amount?: string | number;
   currency?: string;
   gateway_response?: string;
+  transfer_code?: string;
   [key: string]: unknown;
 };
 
@@ -22,25 +23,115 @@ function jsonError(message: string, status: number) {
 }
 
 function verifySignature(
-  body: string,
-  signature: string,
-  secret: string
+  rawBody: Buffer,
+  headers: Headers
 ): boolean {
-  if (!/^[a-f0-9]{128}$/i.test(signature)) return false;
+  const webhookSecret = process.env.PAYSTACK_WEBHOOK_SECRET;
+  const legacySecret = process.env.PAYSTACK_SECRET_KEY;
 
-  const expected = crypto
-    .createHmac("sha512", secret)
-    .update(body)
-    .digest();
+  const modernHeader = headers.get("paystack-signature");
 
-  const supplied = Buffer.from(signature, "hex");
+  // Modern timestamped Paystack signature.
+  if (modernHeader && webhookSecret) {
+    let timestamp: number | null = null;
 
-  return (
-    supplied.length === expected.length &&
-    crypto.timingSafeEqual(supplied, expected)
-  );
+    const signatures: string[] = [];
+
+    for (const part of modernHeader.split(",")) {
+      const separator = part.indexOf("=");
+
+      if (separator === -1) continue;
+
+      const key = part.slice(0, separator).trim();
+      const value = part.slice(separator + 1).trim();
+
+      if (key === "t") {
+        if (
+          timestamp !== null ||
+          !/^\d+$/.test(value)
+        ) {
+          return false;
+        }
+
+        timestamp = Number(value);
+      }
+
+      if (key === "v1") {
+        const colon = value.indexOf(":");
+
+        if (colon === -1) continue;
+
+        const keyId = value.slice(0, colon);
+        const signature = value.slice(colon + 1);
+
+        if (
+          !/^whk_[a-zA-Z0-9_-]+$/.test(keyId) ||
+          !/^[a-f0-9]{128}$/.test(signature)
+        ) {
+          continue;
+        }
+
+        signatures.push(signature);
+      }
+    }
+
+    if (
+      timestamp === null ||
+      signatures.length === 0
+    ) {
+      return false;
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+
+    if (Math.abs(now - timestamp) > 300) {
+      return false;
+    }
+
+    const expected = crypto
+      .createHmac("sha512", webhookSecret)
+      .update(`${timestamp}.`)
+      .update(rawBody)
+      .digest();
+
+    return signatures.some((signature) => {
+      const received = Buffer.from(signature, "hex");
+
+      return (
+        received.length === expected.length &&
+        crypto.timingSafeEqual(received, expected)
+      );
+    });
+  }
+
+  // Legacy Paystack signature.
+  const legacySignature = headers
+    .get("x-paystack-signature")
+    ?.trim();
+
+  if (legacySignature && legacySecret) {
+    if (!/^[a-f0-9]{128}$/i.test(legacySignature)) {
+      return false;
+    }
+
+    const expected = crypto
+      .createHmac("sha512", legacySecret)
+      .update(rawBody)
+      .digest();
+
+    const received = Buffer.from(
+      legacySignature,
+      "hex"
+    );
+
+    return (
+      received.length === expected.length &&
+      crypto.timingSafeEqual(received, expected)
+    );
+  }
+
+  return false;
 }
-
 function validateSuccessfulTransaction(
   data: PaystackEventData,
   payment: {
@@ -72,6 +163,10 @@ function validateSuccessfulTransaction(
 
   return data.amount === expectedCents;
 }
+
+// -----------------------------------------------------
+// CUSTOMER PAYMENT SUCCESS
+// -----------------------------------------------------
 
 async function handleChargeSuccess(data: PaystackEventData) {
   const reference = data.reference;
@@ -122,6 +217,10 @@ async function handleChargeSuccess(data: PaystackEventData) {
     );
   }
 }
+
+// -----------------------------------------------------
+// CUSTOMER PAYMENT FAILURE
+// -----------------------------------------------------
 
 async function handleChargeFailed(data: PaystackEventData) {
   const reference = data.reference;
@@ -257,7 +356,7 @@ async function handleChargeFailed(data: PaystackEventData) {
     );
   }
 
-   const result = await handleFailedPayment({
+  const result = await handleFailedPayment({
     orderId: order.id,
     paystackResponse: JSON.parse(
       JSON.stringify(transaction)
@@ -277,29 +376,296 @@ async function handleChargeFailed(data: PaystackEventData) {
     );
     return;
   }
+
   console.info(
     `Paystack failure event verified and processed for order ${order.id}.`
   );
 }
 
-export async function POST(req: Request) {
-  const secret = process.env.PAYSTACK_SECRET_KEY;
+// -----------------------------------------------------
+// STORE SETTLEMENT TRANSFER EVENTS
+// -----------------------------------------------------
 
-  if (!secret) {
-    console.error("PAYSTACK_SECRET_KEY is not configured.");
-    return jsonError("Webhook processing is unavailable.", 500);
+async function handleSettlementTransfer(
+  eventName: string,
+  data: PaystackEventData
+) {
+  const reference = data.reference;
+
+  if (!reference || typeof reference !== "string") {
+    throw new Error("Paystack transfer event has no reference.");
   }
 
-  const signature = req.headers.get("x-paystack-signature");
+  if (
+    typeof data.amount !== "number" ||
+    !Number.isSafeInteger(data.amount) ||
+    data.amount <= 0
+  ) {
+    throw new Error("Invalid Paystack transfer amount.");
+  }
 
-  if (!signature) {
-    return jsonError("Missing signature.", 401);
+  if (
+    typeof data.currency !== "string" ||
+    data.currency.toUpperCase() !== "GHS"
+  ) {
+    throw new Error("Unexpected Paystack transfer currency.");
+  }
+
+  const settlement = await db.storeSettlement.findUnique({
+    where: {
+      transferReference: reference,
+    },
+  });
+
+  if (!settlement) {
+    throw new Error(
+      `Settlement not found for transfer reference ${reference}.`
+    );
+  }
+
+  const expectedAmount = Math.round(
+    Number(settlement.netAmount.toString()) * 100
+  );
+
+  // Amount mismatch requires reconciliation.
+  if (data.amount !== expectedAmount) {
+    await db.$transaction(async (tx) => {
+      const updated = await tx.storeSettlement.updateMany({
+        where: {
+          id: settlement.id,
+          status: {
+            in: ["PROCESSING", "SUCCESSFUL", "FAILED"],
+          },
+        },
+        data: {
+          status: "REQUIRES_RECONCILIATION",
+          failureReason:
+            "Paystack transfer webhook amount does not match settlement amount.",
+        },
+      });
+
+      if (updated.count !== 1) {
+        return;
+      }
+
+      await tx.settlementEvent.create({
+        data: {
+          settlementId: settlement.id,
+          eventType: "RECONCILIATION_REQUIRED",
+          description: "Paystack transfer amount mismatch.",
+          metadata: {
+            reference,
+            expectedAmount,
+            receivedAmount: data.amount,
+            event: eventName,
+          },
+        },
+      });
+    });
+
+    console.error(
+      `Settlement amount mismatch for ${reference}.`
+    );
+
+    return;
+  }
+
+  let newStatus:
+    | "SUCCESSFUL"
+    | "FAILED"
+    | "REVERSED";
+
+  let eventType:
+    | "TRANSFER_SUCCESS"
+    | "TRANSFER_FAILED"
+    | "TRANSFER_REVERSED";
+
+  if (eventName === "transfer.success") {
+    newStatus = "SUCCESSFUL";
+    eventType = "TRANSFER_SUCCESS";
+  } else if (eventName === "transfer.failed") {
+    newStatus = "FAILED";
+    eventType = "TRANSFER_FAILED";
+  } else if (eventName === "transfer.reversed") {
+    newStatus = "REVERSED";
+    eventType = "TRANSFER_REVERSED";
+  } else {
+    throw new Error(`Unsupported transfer event: ${eventName}`);
+  }
+
+  // Ignore duplicate terminal notifications.
+  if (
+    settlement.status === "SUCCESSFUL" &&
+    newStatus === "SUCCESSFUL"
+  ) {
+    return;
+  }
+
+  if (
+    settlement.status === "FAILED" &&
+    newStatus === "FAILED"
+  ) {
+    return;
+  }
+
+  if (
+    settlement.status === "REVERSED" &&
+    newStatus === "REVERSED"
+  ) {
+    return;
+  }
+
+  // A reversal can arrive after a successful transfer.
+  const validTransition =
+    (settlement.status === "PROCESSING" &&
+      (newStatus === "SUCCESSFUL" || newStatus === "FAILED")) ||
+    (settlement.status === "SUCCESSFUL" &&
+      newStatus === "REVERSED");
+
+  if (!validTransition) {
+    // Conflicting terminal events require reconciliation.
+    if (
+      settlement.status === "SUCCESSFUL" ||
+      settlement.status === "FAILED" ||
+      settlement.status === "REVERSED"
+    ) {
+      await db.$transaction(async (tx) => {
+        const updated = await tx.storeSettlement.updateMany({
+          where: {
+            id: settlement.id,
+            status: settlement.status,
+          },
+          data: {
+            status: "REQUIRES_RECONCILIATION",
+            failureReason:
+              "Conflicting or out-of-order Paystack transfer event.",
+          },
+        });
+
+        if (updated.count !== 1) {
+          return;
+        }
+
+        await tx.settlementEvent.create({
+          data: {
+            settlementId: settlement.id,
+            eventType: "RECONCILIATION_REQUIRED",
+            description:
+              "Conflicting Paystack transfer notification requires reconciliation.",
+            metadata: {
+              reference,
+              currentStatus: settlement.status,
+              receivedEvent: eventName,
+            },
+          },
+        });
+      });
+
+      return;
+    }
+
+    console.warn(
+      `Ignoring transfer event ${eventName} for settlement ${settlement.id} in state ${settlement.status}.`
+    );
+
+    return;
+  }
+
+  // Update settlement and record its event atomically.
+  await db.$transaction(async (tx) => {
+    const updated = await tx.storeSettlement.updateMany({
+      where: {
+        id: settlement.id,
+        status: settlement.status,
+        transferReference: reference,
+      },
+      data: {
+        status: newStatus,
+        providerTransferCode:
+          typeof data.transfer_code === "string"
+            ? data.transfer_code
+            : undefined,
+        completedAt:
+          newStatus === "SUCCESSFUL"
+            ? new Date()
+            : undefined,
+        failureReason:
+          newStatus === "SUCCESSFUL"
+            ? null
+            : newStatus === "FAILED"
+              ? "Paystack confirmed transfer failure."
+              : "Paystack reversed the transfer. Reconciliation required.",
+      },
+    });
+
+    if (updated.count !== 1) {
+      throw new Error("Settlement state changed during webhook processing.");
+    }
+
+    // Do not set the event's unique reference here.
+    // The transfer reference is already associated with
+    // the settlement's initiation event.
+    await tx.settlementEvent.create({
+      data: {
+        settlementId: settlement.id,
+        eventType,
+        description: `Paystack confirmed ${eventName}.`,
+        metadata: {
+          reference,
+          transferCode:
+            typeof data.transfer_code === "string"
+              ? data.transfer_code
+              : null,
+          amount: data.amount,
+          currency: data.currency,
+          providerStatus: data.status ?? null,
+        },
+      },
+    });
+
+    if (newStatus === "REVERSED") {
+      await tx.settlementEvent.create({
+        data: {
+          settlementId: settlement.id,
+          eventType: "RECONCILIATION_REQUIRED",
+          description:
+            "Transfer was reversed. Store balance recovery and reconciliation are required.",
+          metadata: {
+            reference,
+            amount: data.amount,
+          },
+        },
+      });
+    }
+  });
+
+  console.info(
+    `Settlement ${settlement.id} updated to ${newStatus}.`
+  );
+}
+
+// -----------------------------------------------------
+// MAIN PAYSTACK WEBHOOK
+// -----------------------------------------------------
+
+export async function POST(req: Request) {
+  const webhookSecret = process.env.PAYSTACK_WEBHOOK_SECRET;
+  const legacySecret = process.env.PAYSTACK_SECRET_KEY;
+
+  if (!webhookSecret && !legacySecret) {
+    console.error("Paystack webhook secrets are not configured.");
+
+    return jsonError(
+      "Webhook processing is unavailable.",
+      500
+    );
   }
 
   try {
-    const body = await req.text();
+    // Preserve the exact raw request body for signature verification.
+    const rawBody = Buffer.from(await req.arrayBuffer());
 
-    if (!verifySignature(body, signature, secret)) {
+    if (!verifySignature(rawBody, req.headers)) {
       return jsonError("Invalid signature.", 401);
     }
 
@@ -309,7 +675,9 @@ export async function POST(req: Request) {
     };
 
     try {
-      event = JSON.parse(body);
+      event = JSON.parse(
+        rawBody.toString("utf8")
+      );
     } catch {
       return jsonError("Invalid JSON payload.", 400);
     }
@@ -323,7 +691,7 @@ export async function POST(req: Request) {
       return jsonError("Invalid webhook payload.", 400);
     }
 
-    const data = event.data as PaystackEventData;
+    const data = event.data;
 
     switch (event.event) {
       case "charge.success":
@@ -334,15 +702,27 @@ export async function POST(req: Request) {
         await handleChargeFailed(data);
         break;
 
+      case "transfer.success":
+      case "transfer.failed":
+      case "transfer.reversed":
+        await handleSettlementTransfer(event.event, data);
+        break;
+
       case "refund.pending":
       case "refund.processing":
       case "refund.processed":
       case "refund.failed":
       case "refund.needs-attention": {
-        const expectedStatus = event.event.slice("refund.".length);
+        const expectedStatus = event.event.slice(
+          "refund.".length
+        );
 
-        if (data.status?.toLowerCase() !== expectedStatus) {
-          throw new Error("Paystack refund event/status mismatch.");
+        if (
+          data.status?.toLowerCase() !== expectedStatus
+        ) {
+          throw new Error(
+            "Paystack refund event/status mismatch."
+          );
         }
 
         await finalizeRefundOperation(data);
@@ -350,12 +730,24 @@ export async function POST(req: Request) {
       }
 
       default:
-        return NextResponse.json({ received: true });
+        return NextResponse.json({
+          received: true,
+          ignored: true,
+        });
     }
 
-    return NextResponse.json({ received: true });
+    return NextResponse.json({
+      received: true,
+    });
   } catch (error) {
-    console.error("Paystack webhook processing failed:", error);
-    return jsonError("Webhook processing failed.", 500);
+    console.error(
+      "Paystack webhook processing failed:",
+      error
+    );
+
+    return jsonError(
+      "Webhook processing failed.",
+      500
+    );
   }
 }

@@ -1,4 +1,4 @@
- import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Prisma } from "@prisma/client";
 
 const mocks = vi.hoisted(() => ({
@@ -48,8 +48,8 @@ const tx = {
     update: mocks.orderUpdate,
   },
   return: {
-  updateMany: mocks.returnUpdateMany,
-},
+    updateMany: mocks.returnUpdateMany,
+  },
 };
 
 function makeOperation(paymentAmount = "100.00") {
@@ -97,9 +97,8 @@ function makeEvent(status = "processed") {
 
 describe("Refund finalization", () => {
   beforeEach(() => {
-    mocks.returnUpdateMany.mockResolvedValue({ count: 0 });
     vi.clearAllMocks();
-     
+
     const operation = makeOperation();
 
     mocks.findFirst.mockResolvedValue(operation);
@@ -110,12 +109,17 @@ describe("Refund finalization", () => {
         callback(tx)
     );
 
+    mocks.returnUpdateMany.mockResolvedValue({ count: 0 });
+    mocks.queryRaw.mockResolvedValue([]);
+
     mocks.sellerRecordsFindMany.mockResolvedValue([]);
     mocks.sellerRecordCreate.mockResolvedValue({});
     mocks.operationUpdate.mockResolvedValue({});
+
     mocks.operationFindMany.mockResolvedValue([
       { amount: new Prisma.Decimal("10.00") },
     ]);
+
     mocks.auditCreate.mockResolvedValue({});
     mocks.paymentUpdate.mockResolvedValue({});
     mocks.orderUpdate.mockResolvedValue({});
@@ -134,9 +138,7 @@ describe("Refund finalization", () => {
   it("returns unmatched when the refund operation does not exist", async () => {
     mocks.findFirst.mockResolvedValue(null);
 
-    const result = await finalizeRefundOperation(
-      makeEvent()
-    );
+    const result = await finalizeRefundOperation(makeEvent());
 
     expect(result.matched).toBe(false);
     expect(mocks.transaction).not.toHaveBeenCalled();
@@ -176,9 +178,10 @@ describe("Refund finalization", () => {
 
     expect(mocks.sellerRecordCreate).toHaveBeenCalledTimes(3);
 
-    const records = mocks.sellerRecordCreate.mock.calls.map(
-      ([call]) => call.data
-    );
+    const records = mocks.sellerRecordCreate.mock.calls.map(([call]) => ({
+      ...call.data,
+      amount: Number(call.data.amount),
+    }));
 
     expect(records).toEqual(
       expect.arrayContaining([
@@ -258,21 +261,63 @@ describe("Refund finalization", () => {
     ["processing", "PROCESSING"],
     ["needs-attention", "REQUIRES_RECONCILIATION"],
     ["failed", "FAILED"],
-  ])("does not create accounting records for %s refunds", async (status, expectedStatus) => {
-    const result = await finalizeRefundOperation(makeEvent(status));
+  ])(
+    "does not create accounting records for %s refunds",
+    async (status, expectedStatus) => {
+      const result = await finalizeRefundOperation(makeEvent(status));
+
+      expect(result).toMatchObject({
+        matched: true,
+        status: expectedStatus,
+      });
+
+      expect(mocks.sellerRecordCreate).not.toHaveBeenCalled();
+
+      expect(mocks.operationUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: expectedStatus,
+          }),
+        })
+      );
+    }
+  );
+
+  it("does not process a duplicate failed refund event", async () => {
+    mocks.findUnique.mockResolvedValue({
+      ...makeOperation(),
+      status: "FAILED",
+    });
+
+    const result = await finalizeRefundOperation(makeEvent("failed"));
 
     expect(result).toMatchObject({
       matched: true,
-      status: expectedStatus,
+      status: "FAILED",
+      alreadyFinalized: true,
     });
 
     expect(mocks.sellerRecordCreate).not.toHaveBeenCalled();
-    expect(mocks.operationUpdate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          status: expectedStatus,
-        }),
-      })
+    expect(mocks.operationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("does not process a duplicate needs-attention event", async () => {
+    mocks.findUnique.mockResolvedValue({
+      ...makeOperation(),
+      status: "REQUIRES_RECONCILIATION",
+    });
+
+    const result = await finalizeRefundOperation(
+      makeEvent("needs-attention")
     );
+
+    expect(result).toMatchObject({
+      matched: true,
+      status: "REQUIRES_RECONCILIATION",
+      alreadyFinalized: true,
+    });
+
+    expect(mocks.sellerRecordCreate).not.toHaveBeenCalled();
+    expect(mocks.operationUpdate).not.toHaveBeenCalled();
   });
 });

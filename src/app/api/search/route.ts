@@ -48,13 +48,12 @@ export async function GET(request: Request) {
       );
     }
 
-    const requestedSort = searchParams.get("sort") ?? "newest";
+   const requestedSort = searchParams.get("sort");
 
-    const sort: ProductSort = validSorts.includes(
-      requestedSort as ProductSort
-    )
-      ? (requestedSort as ProductSort)
-      : "newest";
+const sort: ProductSort | undefined =
+  requestedSort && validSorts.includes(requestedSort as ProductSort)
+    ? (requestedSort as ProductSort)
+    : undefined;
 
     const page = Math.max(
       1,

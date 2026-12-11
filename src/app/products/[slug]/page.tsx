@@ -10,8 +10,6 @@ import { Star, Truck, ShieldCheck, MessageCircle, Check } from "lucide-react";
 import ReviewSection from "@/components/product/ReviewSection";
 import AddToCartButton from "@/components/product/AddToCartButton";
 import ProductSellerOffers from "@/components/product/ProductSellerOffers";
-import ChatBox from "@/components/chat/ChatBox";
-import StartChatButton from "@/components/chat/StartChatButton";
 import RecentlyViewedTracker from "@/components/RecentlyViewedTracker";
 import ProductImageGallery from "@/components/product/ProductImageGallery";
 export async function generateMetadata({
@@ -112,10 +110,13 @@ export default async function ProductPage({ params }: { params: Promise<{ slug: 
         orderBy: { createdAt: "asc" },
         include: {
           sellerOffers: {
-            where: {
-              status: "ACTIVE",
-              stockQuantity: { gt: 0 }
-            },
+  where: {
+    status: "ACTIVE",
+    stockQuantity: { gt: 0 },
+    store: {
+      isActive: true,
+    },
+  },
             orderBy: { price: "asc" },
             include: {
               flashDeals: {
@@ -127,14 +128,22 @@ export default async function ProductPage({ params }: { params: Promise<{ slug: 
                   orderBy: { endsAt: "asc" },
                   take: 1,
                 },
-              seller: {
-                select: {
-                  businessName: true,
-                  id: true,
-                  userId: true,
-                  logoUrl: true
-                }
-              }
+             seller: {
+  select: {
+    businessName: true,
+    id: true,
+    userId: true,
+    logoUrl: true
+  }
+},
+store: {
+  select: {
+    id: true,
+    name: true,
+    logoUrl: true,
+    isActive: true,
+  },
+}
             }
           }
         }
@@ -186,11 +195,13 @@ export default async function ProductPage({ params }: { params: Promise<{ slug: 
           Number(deal.promotionalPrice) < Number(offer.price);
 
         return {
-          offerId: offer.id,
-          sellerId: offer.seller.id,
-          sellerName: offer.seller.businessName,
-          sellerLogoUrl: offer.seller.logoUrl,
-          price: hasValidDeal
+  offerId: offer.id,
+  sellerId: offer.seller.id,
+  sellerName: offer.store.name,
+  storeId: offer.store.id,
+  storeName: offer.store.name,
+  storeLogoUrl: offer.store.logoUrl,
+  price: hasValidDeal
             ? Number(deal.promotionalPrice)
             : Number(offer.price),
           originalPrice: hasValidDeal ? Number(offer.price) : null,
@@ -274,11 +285,11 @@ let initialMessages: {
                 : bestOffer.condition === "REFURBISHED"
                   ? "https://schema.org/RefurbishedCondition"
                   : "https://schema.org/NewCondition",
-          ...(seller?.businessName
+      ...(bestOffer?.store.name
   ? {
       seller: {
         "@type": "Organization",
-        name: seller.businessName,
+        name: bestOffer.store.name,
       },
     }
   : {}),
@@ -399,8 +410,8 @@ return (
                 bestVariantId={bestVariant?.id}
                 price={price}
                 stock={stock}
-                sellerId={seller?.id}
-                sellerName={seller?.businessName}
+               sellerId={seller?.id}
+               sellerName={bestOffer?.store.name}
               />
 
               <div className="flex items-center justify-center gap-2 text-sm text-gray-500">
@@ -420,40 +431,6 @@ return (
           imageUrl={product.images[0]?.url ?? null}
           variants={sellerOfferVariants}
         />
-
-        {/* SELLER & CHAT SECTION (Full Width Below) */}
-        {seller && (
-          <div className="mt-16 border-t border-gray-200 pt-10">
-            <div className="bg-gray-50 rounded-2xl p-6 md:p-8 border border-gray-100">
-              <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
-                <div>
-                  <h3 className="text-lg font-bold text-gray-900">Sold by {seller.businessName}</h3>
-                  <p className="text-sm text-gray-500 mt-1">Verified Seller • 98% Positive Ratings</p>
-                </div>
-
-                {session ? (
-                  <div className="w-full md:w-96">
-                    {conversationId ? (
-                      <div className="h-64">
-                         <ChatBox conversationId={conversationId} initialMessages={initialMessages} />
-                      </div>
-                    ) : (
-                      <StartChatButton
-                        receiverId={seller.userId}
-                        productId={product.id}
-                        productName={product.title}
-                      />
-                    )}
-                  </div>
-                ) : (
-                  <Link href="/login" className="px-6 py-2 bg-white border border-gray-300 text-gray-700 rounded-lg font-medium hover:bg-gray-50 transition">
-                    Log in to chat
-                  </Link>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
 
         {/* REVIEWS SECTION */}
         <div className="mt-16">

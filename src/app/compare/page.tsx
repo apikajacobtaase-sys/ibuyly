@@ -27,10 +27,34 @@ import {
   Sparkles,
   Star,
   Trash2,
+  ShoppingCart,
   Trophy,
   X,
 } from "lucide-react";
 import { useCompareStore } from "@/store/compareStore";
+import { useCartStore } from "@/store/cartStore";
+interface SellerOffer {
+  offerId: string;
+  variantId: string;
+  storeId: string;
+  storeName: string;
+  storeLogoUrl: string | null;
+  sellerId: string;
+  sellerName: string;
+  sellerVerified: boolean;
+  sellerTrustScore: number | null;
+  sellerRating: number | null;
+  sellerFulfillmentRate: number | null;
+  sellerReturnRate: number | null;
+  sellerTotalOrders: number;
+  price: number;
+  originalPrice: number | null;
+  stockQuantity: number;
+  condition: string;
+  sellerSku: string | null;
+  variantSku: string;
+  variantAttributes: Record<string, unknown>;
+}
 
 interface ProductData {
   id: string;
@@ -38,6 +62,7 @@ interface ProductData {
   slug: string;
   description: string;
   imageUrl: string | null;
+  offers: SellerOffer[];
   price: number | null;
   compareAtPrice: number | null;
   stockQuantity: number;
@@ -168,6 +193,7 @@ const isConversationalMessage = (message: string) =>
 export default function ComparePage() {
   const { data: session, status } = useSession();
   const { items, addItem, removeItem, clearCompare } = useCompareStore();
+  const { addItem: addCartItem } = useCartStore();
 
   const userId = session?.user?.id || null;
   const isLoggedIn = status === "authenticated" && !!userId;
@@ -207,6 +233,8 @@ export default function ComparePage() {
   const [isLoading, setIsLoading] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [addingOfferId, setAddingOfferId] = useState<string | null>(null);
+  const [addedOfferId, setAddedOfferId] = useState<string | null>(null);
 
   const [error, setError] = useState("");
   const [analysisError, setAnalysisError] = useState("");
@@ -216,6 +244,38 @@ export default function ComparePage() {
   const previousUserId = useRef<string | null>(null);
   const initialized = useRef(false);
   const catalogueRequest = useRef(0);
+  const handleAddOfferToCart = async (
+  product: ProductData,
+  offer: SellerOffer
+) => {
+  setAddingOfferId(offer.offerId);
+  setAddedOfferId(null);
+
+  try {
+    const added = await addCartItem({
+      productId: product.id,
+      variantId: offer.variantId,
+      offerId: offer.offerId,
+      title: product.title,
+      price: offer.price,
+      originalPrice: offer.originalPrice,
+      imageUrl: product.imageUrl,
+      slug: product.slug,
+      stockQuantity: offer.stockQuantity,
+      sellerId: offer.sellerId,
+      sellerName: offer.storeName,
+      quantity: 1,
+    });
+
+    if (added) {
+      setAddedOfferId(offer.offerId);
+    }
+  } catch (error) {
+    console.error("Failed to add seller offer to cart:", error);
+  } finally {
+    setAddingOfferId(null);
+  }
+};
 
   const createSessionId = () => {
     if (typeof crypto !== "undefined" && crypto.randomUUID) {
@@ -1177,14 +1237,166 @@ export default function ComparePage() {
                           )}
 
                           <span className="truncate text-[10px] text-slate-500">
-                            {product.sellerName || "Seller unavailable"}
+                           {product.sellerName || "Store unavailable"}
                           </span>
                         </div>
                       </article>
                     );
                   })}
                 </div>
+                     {/* Compare sellers */}
+<section className="mb-6 overflow-hidden rounded-2xl border border-orange-200 bg-white shadow-sm">
+  <div className="border-b border-orange-100 bg-orange-50/70 p-4">
+    <div className="flex items-center gap-2">
+      <ShoppingCart size={19} className="text-orange-600" />
+      <h3 className="font-bold text-slate-900">Compare Stores</h3>
+    </div>
+    <p className="mt-1 text-xs text-slate-500">
+      Compare prices and offers from different stores selling the same product.
+    </p>
+  </div>
 
+  <div className="space-y-5 p-4">
+    {products.map((product) => (
+      <div key={product.id} className="space-y-3">
+        <div className="flex items-center gap-3">
+          {product.imageUrl && (
+            <div className="relative h-12 w-12 shrink-0 overflow-hidden rounded-lg bg-slate-100">
+              <Image
+                src={product.imageUrl}
+                alt={product.title}
+                fill
+                sizes="48px"
+                className="object-contain"
+              />
+            </div>
+          )}
+
+          <div className="min-w-0">
+            <h4 className="truncate text-sm font-semibold text-slate-900">
+              {product.title}
+            </h4>
+            <p className="text-xs text-slate-500">
+              {product.offers.length} active store offer(s)
+            </p>
+          </div>
+        </div>
+
+        {product.offers.length === 0 ? (
+          <p className="rounded-xl bg-slate-50 p-4 text-sm text-slate-500">
+            No active store offers are currently available.
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {product.offers.map((offer, index) => {
+              const isCheapest = index === 0;
+
+              return (
+                <div
+                  key={offer.offerId}
+                  className={`rounded-xl border p-3 ${
+                    isCheapest
+                      ? "border-green-300 bg-green-50/40"
+                      : "border-slate-200 bg-white"
+                  }`}
+                >
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex min-w-0 items-center gap-3">
+                      {offer.storeLogoUrl ? (
+                        <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-full border border-slate-200 bg-white">
+                          <Image
+                            src={offer.storeLogoUrl}
+                            alt={offer.storeName}
+                            fill
+                            sizes="40px"
+                            className="object-contain"
+                          />
+                        </div>
+                      ) : (
+                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-orange-100 text-sm font-bold text-orange-700">
+                          {offer.storeName.charAt(0).toUpperCase()}
+                        </div>
+                      )}
+
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-sm font-semibold text-slate-900">
+                            {offer.storeName}
+                          </span>
+
+                          {offer.sellerVerified && (
+                            <ShieldCheck
+                              size={14}
+                              className="shrink-0 text-green-600"
+                            />
+                          )}
+
+                          {isCheapest && (
+                            <span className="rounded-full bg-green-100 px-2 py-0.5 text-[9px] font-bold text-green-700">
+                              LOWEST PRICE
+                            </span>
+                          )}
+                        </div>
+
+                        <p className="mt-1 text-[11px] text-slate-500">
+                          {offer.stockQuantity} available . {offer.condition}
+                        </p>
+
+                        {offer.sellerRating !== null && (
+                          <p className="mt-1 flex items-center gap-1 text-[11px] text-slate-500">
+                            <Star
+                              size={11}
+                              className="fill-amber-400 text-amber-400"
+                            />
+                            {offer.sellerRating.toFixed(1)} seller rating
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 sm:flex-col sm:items-end">
+                      <span className="text-lg font-extrabold text-slate-900">
+                        {money(offer.price)}
+                      </span>
+
+                      <button
+                        type="button"
+                        disabled={
+                          addingOfferId === offer.offerId ||
+                          offer.stockQuantity < 1
+                        }
+                        onClick={() => handleAddOfferToCart(product, offer)}
+                        className={`flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-bold text-white transition ${
+                          addedOfferId === offer.offerId
+                            ? "bg-green-600"
+                            : "bg-orange-500 hover:bg-orange-600"
+                        } disabled:cursor-not-allowed disabled:opacity-50`}
+                      >
+                        {addingOfferId === offer.offerId ? (
+                          "Adding..."
+                        ) : addedOfferId === offer.offerId ? (
+                          <>
+                            <Check size={14} />
+                            Added
+                          </>
+                        ) : (
+                          <>
+                            <ShoppingCart size={14} />
+                            Add to cart
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    ))}
+  </div>
+</section>
                 {/* AI analysis */}
                 <section className="mb-6 overflow-hidden rounded-2xl border border-green-200 bg-white shadow-sm">
                   <div className="flex items-center gap-3 border-b border-green-100 bg-green-50/70 p-4">

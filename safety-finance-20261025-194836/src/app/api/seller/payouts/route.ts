@@ -117,7 +117,7 @@ export async function POST(req: Request) {
 
     if (amount > availableBalance) {
       return NextResponse.json(
-        { error: `Requested amount exceeds available balance of GHâ‚µ ${availableBalance.toFixed(2)}` },
+        { error: `Requested amount exceeds available balance of GHS ${availableBalance.toFixed(2)}` },
         { status: 400 }
       );
     }

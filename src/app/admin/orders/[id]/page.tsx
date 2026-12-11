@@ -147,7 +147,7 @@ const reconcileRefund = async (refundId: string) => {
                       <p className="font-semibold text-gray-900 text-sm">{group.sellerName}</p>
                     </div>
                     <p className="font-semibold text-indigo-600 text-sm">
-                      GHâ‚µ {group.subtotal.toFixed(2)}
+                      GHS{group.subtotal.toFixed(2)}
                     </p>
                   </div>
                   <div className="space-y-2">
@@ -158,7 +158,7 @@ const reconcileRefund = async (refundId: string) => {
         <div className="flex-1 min-w-0">
           <p className="text-gray-900 font-medium">{item.title}</p>
           <p className="text-xs text-gray-500 mt-1">
-            SKU: {item.sku} • Qty: {item.quantity} × GH₵ {item.price.toFixed(2)}
+            SKU: {item.sku} • Qty: {item.quantity} × GHS {item.price.toFixed(2)}
           </p>
         </div>
         <p className="font-medium text-gray-900 whitespace-nowrap">
@@ -204,7 +204,7 @@ const reconcileRefund = async (refundId: string) => {
             <div className="mt-4 pt-4 border-t border-gray-200 flex justify-between items-center">
               <span className="font-semibold text-gray-900">Order Total</span>
               <span className="text-xl font-bold text-indigo-600">
-                GHâ‚µ {order.totalAmount.toFixed(2)}
+                GHS{order.totalAmount.toFixed(2)}
               </span>
             </div>
           </div>
