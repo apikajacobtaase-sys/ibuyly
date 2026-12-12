@@ -64,7 +64,7 @@ vi.mock("@/lib/settlements/encryption", () => ({
 
 import { POST } from "@/app/api/seller/settlements/account/route";
 
-function createRequest() {
+function createRequest(overrides: Record<string, unknown> = {}) {
   return new Request("http://localhost/api/seller/settlements/account", {
     method: "POST",
     headers: {
@@ -76,6 +76,8 @@ function createRequest() {
       accountName: "Test Seller",
       accountNumber: "0241234567",
       phoneNumber: "0241234567",
+      storeEmail: "store@example.com",
+      ...overrides,
     }),
   });
 }
@@ -133,6 +135,12 @@ describe("Settlement account OTP delivery", () => {
 
     expect(mocks.sendBmsOtpSms).toHaveBeenCalledTimes(1);
     expect(mocks.sendEmail).toHaveBeenCalledTimes(1);
+
+    expect(mocks.sendEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: "store@example.com",
+      })
+    );
   });
 
   it("accepts delivery when SMS succeeds but email fails", async () => {
@@ -205,51 +213,52 @@ describe("Settlement account OTP delivery", () => {
     expect(response.status).toBe(200);
     expect(data.delivery).toEqual({
       sms: "SUBMITTED",
-      email: "FAILED",
+      email: "SUBMITTED",
     });
 
     expect(mocks.sendBmsOtpSms).toHaveBeenCalledTimes(1);
-    expect(mocks.sendEmail).not.toHaveBeenCalled();
+
+    expect(mocks.sendEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: "store@example.com",
+      })
+    );
 
     expect(mocks.verificationUpsert).toHaveBeenCalledWith(
       expect.objectContaining({
         create: expect.objectContaining({
-          emailAddress: null,
+          emailAddress: "store@example.com",
         }),
       })
     );
   });
 
-  it("uses the authenticated owner's email instead of a client-supplied email", async () => {
-    const request = new Request(
-      "http://localhost/api/seller/settlements/account",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          storeId: "store-123",
-          provider: "MTN",
-          accountName: "Test Seller",
-          accountNumber: "0241234567",
-          phoneNumber: "0241234567",
-          email: "attacker@example.com",
-        }),
-      }
+  it("uses the supplied store email instead of the authenticated owner's email", async () => {
+    const response = await POST(
+      createRequest({
+        storeEmail: "business@example.com",
+      })
     );
 
-    await POST(request);
+    expect(response.status).toBe(200);
 
     expect(mocks.sendEmail).toHaveBeenCalledWith(
       expect.objectContaining({
-        to: "owner@example.com",
+        to: "business@example.com",
       })
     );
 
     expect(mocks.sendEmail).not.toHaveBeenCalledWith(
       expect.objectContaining({
-        to: "attacker@example.com",
+        to: "owner@example.com",
+      })
+    );
+
+    expect(mocks.verificationUpsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({
+          emailAddress: "business@example.com",
+        }),
       })
     );
   });
@@ -266,6 +275,7 @@ describe("Settlement account OTP delivery", () => {
     expect(mocks.verificationUpsert).toHaveBeenCalledWith(
       expect.objectContaining({
         update: expect.objectContaining({
+          emailAddress: "store@example.com",
           smsMessageId: null,
           smsStatus: "PENDING",
           smsStatusUpdatedAt: null,
@@ -277,5 +287,17 @@ describe("Settlement account OTP delivery", () => {
         }),
       })
     );
+  });
+
+  it("rejects an invalid store email address", async () => {
+    const response = await POST(
+      createRequest({
+        storeEmail: "invalid-email",
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(mocks.sendEmail).not.toHaveBeenCalled();
+    expect(mocks.sendBmsOtpSms).not.toHaveBeenCalled();
   });
 });

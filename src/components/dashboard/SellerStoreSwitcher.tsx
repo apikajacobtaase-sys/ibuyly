@@ -14,6 +14,7 @@ import {
   ShieldCheck,
   Wallet,
   AlertCircle,
+  Mail,
 } from "lucide-react";
 
 interface SellerStore {
@@ -74,6 +75,7 @@ interface ApiResponse {
   success?: boolean;
   error?: string;
   message?: string;
+  emailDestination?: string;
   store?: {
     id: string;
     name: string;
@@ -106,6 +108,7 @@ export default function SellerStoreSwitcher() {
   const [accountName, setAccountName] = useState("");
   const [accountNumber, setAccountNumber] = useState("");
   const [phoneNumber, setPhoneNumber] = useState("");
+  const [storeEmail, setStoreEmail] = useState("");
   const [otp, setOtp] = useState("");
 
   async function loadWorkspace() {
@@ -330,6 +333,15 @@ export default function SellerStoreSwitcher() {
 
     if (!onboardingStoreId) return;
 
+    const normalizedEmail = storeEmail.trim().toLowerCase();
+
+    if (
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)
+    ) {
+      setError("Enter a valid store email address.");
+      return;
+    }
+
     setSaving(true);
     setError("");
     setSuccess("");
@@ -348,6 +360,7 @@ export default function SellerStoreSwitcher() {
             accountName: accountName.trim(),
             accountNumber: accountNumber.trim(),
             phoneNumber: phoneNumber.trim(),
+            storeEmail: normalizedEmail,
           }),
         }
       );
@@ -360,9 +373,12 @@ export default function SellerStoreSwitcher() {
         );
       }
 
+      setStoreEmail(normalizedEmail);
       setSettlementStep("OTP");
+
       setSuccess(
-        data.message || "Verification code sent successfully."
+        data.message ||
+          `Verification code submitted to ${normalizedEmail} and your mobile number.`
       );
 
       await loadWorkspace();
@@ -472,6 +488,7 @@ export default function SellerStoreSwitcher() {
       setAccountName("");
       setAccountNumber("");
       setPhoneNumber("");
+      setStoreEmail("");
       setOtp("");
       setSettlementStep("WALLET");
 
@@ -533,8 +550,6 @@ export default function SellerStoreSwitcher() {
         !store.isActive
     ) || [];
 
-  // Approved and active stores are listed separately so their
-  // settlement setup can be completed without changing store status.
   const settlementStores =
     workspace.stores?.filter(
       (store) =>
@@ -553,6 +568,11 @@ export default function SellerStoreSwitcher() {
     canCreateStore;
 
   if (!hasWorkspaceContent) return null;
+
+  const normalizedStoreEmail = storeEmail.trim().toLowerCase();
+
+  const isValidStoreEmail =
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedStoreEmail);
 
   return (
     <section
@@ -943,9 +963,7 @@ export default function SellerStoreSwitcher() {
               <Loader2 className="h-4 w-4 animate-spin" />
             )}
 
-            {saving
-              ? "Creating store..."
-              : "Create store"}
+            {saving ? "Creating store..." : "Create store"}
           </button>
         </form>
       )}
@@ -1124,6 +1142,37 @@ export default function SellerStoreSwitcher() {
                 />
               </div>
 
+              {/* New store email field */}
+              <div>
+                <label
+                  htmlFor="settlement-store-email"
+                  className="mb-1 flex items-center gap-1.5 text-xs font-medium text-gray-700"
+                >
+                  <Mail className="h-3.5 w-3.5 text-orange-600" />
+                  Store email address
+                </label>
+
+                <input
+                  id="settlement-store-email"
+                  type="email"
+                  required
+                  maxLength={254}
+                  autoComplete="email"
+                  value={storeEmail}
+                  onChange={(event) =>
+                    setStoreEmail(event.target.value)
+                  }
+                  placeholder="store@example.com"
+                  disabled={saving}
+                  className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2.5 text-sm outline-none focus:border-orange-500"
+                />
+
+                <p className="mt-1 text-[11px] leading-5 text-gray-500">
+                  Your settlement verification code and future store
+                  communications will be sent to this address.
+                </p>
+              </div>
+
               <p className="rounded-lg bg-orange-100/70 p-2.5 text-xs leading-5 text-orange-800">
                 The wallet number and OTP phone number must be
                 identical. Use a valid Ghanaian MTN or Telecel
@@ -1136,9 +1185,10 @@ export default function SellerStoreSwitcher() {
                   saving ||
                   accountName.trim().length < 2 ||
                   !accountNumber.trim() ||
-                  !phoneNumber.trim()
+                  !phoneNumber.trim() ||
+                  !isValidStoreEmail
                 }
-                className="flex w-full items-center justify-center gap-2 rounded-lg bg-orange-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-orange-600 disabled:opacity-60"
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-orange-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-orange-600 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {saving && (
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -1162,10 +1212,26 @@ export default function SellerStoreSwitcher() {
                 Verify wallet ownership
               </div>
 
-              <p className="text-xs leading-5 text-gray-600">
-                Enter the six-digit verification code sent to
-                your mobile money number.
-              </p>
+              <div className="rounded-lg border border-orange-100 bg-white p-3">
+                <p className="text-xs leading-5 text-gray-600">
+                  Enter the six-digit verification code sent to
+                  your store email and mobile money number.
+                </p>
+
+                {storeEmail && (
+                  <p className="mt-2 flex items-center gap-1.5 break-all text-xs font-semibold text-orange-700">
+                    <Mail className="h-3.5 w-3.5 shrink-0" />
+                    {storeEmail}
+                  </p>
+                )}
+
+                {phoneNumber && (
+                  <p className="mt-1 flex items-center gap-1.5 text-xs text-gray-600">
+                    <Smartphone className="h-3.5 w-3.5 shrink-0" />
+                    {phoneNumber}
+                  </p>
+                )}
+              </div>
 
               <div>
                 <label
@@ -1239,7 +1305,6 @@ export default function SellerStoreSwitcher() {
                   Paystack to complete settlement setup.
                 </p>
               </div>
-
               <button
                 type="button"
                 onClick={handleConfigureRecipient}

@@ -1,5 +1,4 @@
-
-import { NextResponse } from "next/server";
+ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { db } from "@/lib/db";
@@ -16,6 +15,12 @@ const verifySchema = z.object({
   storeId: z.string().min(1).max(100),
   otp: z.string().regex(/^\d{6}$/, "Enter a valid six-digit OTP."),
 });
+
+const storeEmailSchema = z
+  .string()
+  .trim()
+  .email()
+  .max(254);
 
 function hasAcceptedDelivery(challenge: {
   smsStatus: string;
@@ -108,7 +113,7 @@ export async function POST(request: Request) {
       );
     }
 
-    // Allow verification if either BMS SMS or email was accepted.
+    // At least one delivery channel must have accepted the OTP.
     if (!hasAcceptedDelivery(challenge)) {
       return NextResponse.json(
         {
@@ -216,6 +221,26 @@ export async function POST(request: Request) {
         currentChallenge.attempts >= OTP_MAX_ATTEMPTS
       ) {
         throw new Error("VERIFICATION_EXPIRED_OR_INVALID");
+      }
+
+      // Save the store email only when the email provider accepted
+      // the OTP submission and the stored address is valid.
+      const emailResult = storeEmailSchema.safeParse(
+        currentChallenge.emailAddress,
+      );
+
+      if (
+        currentChallenge.emailStatus === "SUBMITTED" &&
+        emailResult.success
+      ) {
+        await tx.store.update({
+          where: {
+            id: storeId,
+          },
+          data: {
+            email: emailResult.data.toLowerCase(),
+          },
+        });
       }
 
       const account = await tx.storeSettlementAccount.upsert({

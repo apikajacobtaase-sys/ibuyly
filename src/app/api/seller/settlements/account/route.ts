@@ -24,6 +24,7 @@ export const runtime = "nodejs";
 
 const accountSchema = z.object({
   storeId: z.string().min(1).max(100).optional(),
+  storeEmail: z.string().trim().email("Enter a valid store email address.").max(254),
   provider: z.enum(["MTN", "TELECEL"]),
   accountName: z.string().trim().min(2).max(100),
   accountNumber: z.string().trim().min(10).max(15),
@@ -132,15 +133,6 @@ export async function POST(request: Request) {
       return access.response;
     }
 
-    // Retrieve the authenticated seller owner's registered email.
-    // Never accept the email address from the client.
-    const owner = await db.user.findUnique({
-      where: { id: access.userId },
-      select: { email: true },
-    });
-
-    const ownerEmail = owner?.email?.trim() || null;
-
     const body = await request.json();
     const parsed = accountSchema.safeParse(body);
 
@@ -163,7 +155,13 @@ export async function POST(request: Request) {
       );
     }
 
-    const { provider, accountName } = parsed.data;
+    const {
+      provider,
+      accountName,
+      storeEmail,
+    } = parsed.data;
+
+    const normalizedStoreEmail = storeEmail.toLowerCase();
 
     const accountNumber = normalizeGhanaPhone(
       parsed.data.accountNumber,
@@ -288,10 +286,8 @@ export async function POST(request: Request) {
         attempts: 0,
         resendCount: 0,
         lastSentAt: new Date(),
-
         smsStatus: "PENDING",
-
-        emailAddress: ownerEmail,
+        emailAddress: normalizedStoreEmail,
         emailStatus: "PENDING",
       },
       update: {
@@ -307,13 +303,11 @@ export async function POST(request: Request) {
           increment: 1,
         },
         lastSentAt: new Date(),
-
         smsMessageId: null,
         smsStatus: "PENDING",
         smsStatusUpdatedAt: null,
         smsProviderError: null,
-
-        emailAddress: ownerEmail,
+        emailAddress: normalizedStoreEmail,
         emailMessageId: null,
         emailStatus: "PENDING",
         emailStatusUpdatedAt: null,
@@ -321,7 +315,6 @@ export async function POST(request: Request) {
       },
     });
 
-    // Send the same OTP through SMS and email independently.
     const [smsResult, emailResult] = await Promise.all([
       sendBmsOtpSms(
         phoneNumber,
@@ -334,33 +327,28 @@ export async function POST(request: Request) {
             : "BMS SMS submission failed.",
       })),
 
-      ownerEmail
-        ? sendEmail({
-            to: ownerEmail,
-            subject: "iBUY Settlement Account Verification",
-            html: `
-              <div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:24px;color:#222">
-                <h2>Verify your settlement account</h2>
-                <p>Your iBUY settlement account verification code is:</p>
-                <div style="font-size:32px;font-weight:bold;letter-spacing:8px;padding:16px;background:#f5f5f5;text-align:center">
-                  ${otp}
-                </div>
-                <p>This code expires in ${OTP_EXPIRY_MINUTES} minutes.</p>
-                <p>Do not share this code with anyone.</p>
-                <p>iBUY Africa</p>
-              </div>
-            `,
-          }).catch((error) => ({
-            success: false as const,
-            error:
-              error instanceof Error
-                ? error.message
-                : "Email submission failed.",
-          }))
-        : Promise.resolve({
-            success: false as const,
-            error: "Seller owner's registered email address is unavailable.",
-          }),
+      sendEmail({
+        to: normalizedStoreEmail,
+        subject: "iBUY Store Verification Code",
+        html: `
+          <div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:24px;color:#222">
+            <h2>Verify your store email</h2>
+            <p>Your iBUY settlement account verification code is:</p>
+            <div style="font-size:32px;font-weight:bold;letter-spacing:8px;padding:16px;background:#f5f5f5;text-align:center">
+              ${otp}
+            </div>
+            <p>This code expires in ${OTP_EXPIRY_MINUTES} minutes.</p>
+            <p>Do not share this code with anyone.</p>
+            <p>iBUY Africa</p>
+          </div>
+        `,
+      }).catch((error) => ({
+        success: false as const,
+        error:
+          error instanceof Error
+            ? error.message
+            : "Email submission failed.",
+      })),
     ]);
 
     const smsAccepted =
@@ -373,7 +361,6 @@ export async function POST(request: Request) {
       "id" in emailResult &&
       !!emailResult.id;
 
-    // Save delivery results independently.
     await db.storeSettlementVerification.updateMany({
       where: {
         storeId,
@@ -386,8 +373,7 @@ export async function POST(request: Request) {
         smsProviderError: smsAccepted
           ? null
           : smsResult.error || "BMS SMS submission failed.",
-
-        emailAddress: ownerEmail,
+        emailAddress: normalizedStoreEmail,
         emailMessageId: emailAccepted ? emailResult.id : null,
         emailStatus: emailAccepted ? "SUBMITTED" : "FAILED",
         emailStatusUpdatedAt: new Date(),
@@ -397,7 +383,6 @@ export async function POST(request: Request) {
       },
     });
 
-    // The OTP remains valid if either channel accepted it.
     if (!smsAccepted && !emailAccepted) {
       return NextResponse.json(
         {
@@ -418,6 +403,7 @@ export async function POST(request: Request) {
         },
         expiresInMinutes: OTP_EXPIRY_MINUTES,
         destination: `*******${last4}`,
+        emailDestination: normalizedStoreEmail,
       },
       { status: 200 },
     );

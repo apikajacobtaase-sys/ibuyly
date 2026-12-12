@@ -124,6 +124,7 @@ model Store {
   name        String
   slug        String  @unique
   description String?
+  email       String?
   logoUrl     String? @map("logo_url")
 
   approvalStatus StoreApprovalStatus @default(APPROVED) @map("approval_status")
