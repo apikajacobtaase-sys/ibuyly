@@ -3,7 +3,7 @@ import { z } from "zod";
 
 import { db } from "@/lib/db";
 import { authorizeSellerOwner } from "@/lib/seller-auth";
-
+import { decryptSettlementAccount } from "@/lib/settlements/encryption";
 import { createSettlementRecipient } from "@/lib/settlements/paystack-recipient";
 
 export const runtime = "nodejs";
@@ -96,6 +96,17 @@ export async function POST(request: Request) {
       );
     }
 
+    const accountNumber = decryptSettlementAccount(
+      account.encryptedAccountNumber,
+    );
+
+    if (!/^233\d{9}$/.test(accountNumber)) {
+      return NextResponse.json(
+        { error: "Invalid settlement wallet number." },
+        { status: 400 },
+      );
+    }
+
     const recipient = await createSettlementRecipient({
       provider: account.provider,
       accountName: account.accountName,
@@ -109,6 +120,47 @@ export async function POST(request: Request) {
         },
         { status: 409 },
       );
+    }
+
+    // Check whether Paystack returned a recipient code already in use.
+    const existingAccounts = await db.storeSettlementAccount.findMany({
+      where: {
+        paystackRecipientCode: recipient.recipientCode,
+        id: { not: account.id },
+      },
+      select: {
+        provider: true,
+        encryptedAccountNumber: true,
+      },
+    });
+
+    // A shared recipient is allowed only for the exact same wallet
+    // number and provider.
+    for (const existing of existingAccounts) {
+      const existingNumber = decryptSettlementAccount(
+        existing.encryptedAccountNumber,
+      );
+
+      if (
+        existing.provider !== account.provider ||
+        existingNumber !== accountNumber
+      ) {
+        console.error(
+          "Paystack recipient code collision detected.",
+          {
+            storeId: store.id,
+            settlementAccountId: account.id,
+          },
+        );
+
+        return NextResponse.json(
+          {
+            error:
+              "Paystack returned a recipient already associated with a different settlement wallet. Please contact support.",
+          },
+          { status: 409 },
+        );
+      }
     }
 
     const updated = await db.storeSettlementAccount.updateMany({

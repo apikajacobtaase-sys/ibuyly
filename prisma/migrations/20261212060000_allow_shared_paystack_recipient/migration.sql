@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS "store_settlement_accounts_paystack_recipient_code_key";

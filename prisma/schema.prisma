@@ -164,7 +164,7 @@ model StoreSettlementAccount {
   accountName            String                  @map("account_name")
   encryptedAccountNumber String                  @map("encrypted_account_number")
   accountNumberLast4     String                  @map("account_number_last4")
-  paystackRecipientCode  String?                 @unique @map("paystack_recipient_code")
+  paystackRecipientCode  String?                 @map("paystack_recipient_code")
   status                 SettlementAccountStatus @default(PENDING)
 
   verificationCodeHash      String?   @map("verification_code_hash")
