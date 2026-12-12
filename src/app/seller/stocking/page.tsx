@@ -275,7 +275,7 @@ export default function StockingPage() {
                       : "bg-white border border-gray-200 text-gray-600 hover:bg-gray-50"
                   }`}
                 >
-                  {filter === "all" ? "All Stock" : filter === "low_stock" ? "Low Stock (â‰¤10)" : "Out of Stock"}
+                  {filter === "all" ? "All Stock" : filter === "low_stock" ? "Low Stock (10)" : "Out of Stock"}
                 </button>
               ))}
             </div>

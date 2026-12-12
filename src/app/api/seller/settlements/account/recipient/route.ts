@@ -1,17 +1,18 @@
-import { NextResponse } from "next/server";
-import { cookies } from "next/headers";
+ import { NextResponse } from "next/server";
+import { z } from "zod";
 
 import { db } from "@/lib/db";
-import {
-  authorizeSellerOwner,
-  ACTIVE_STORE_COOKIE,
-} from "@/lib/seller-auth";
+import { authorizeSellerOwner } from "@/lib/seller-auth";
 
 import { createSettlementRecipient } from "@/lib/settlements/paystack-recipient";
 
 export const runtime = "nodejs";
 
-export async function POST() {
+const recipientSchema = z.object({
+  storeId: z.string().min(1).max(100),
+});
+
+export async function POST(request: Request) {
   try {
     const access = await authorizeSellerOwner();
 
@@ -19,15 +20,17 @@ export async function POST() {
       return access.response;
     }
 
-    const cookieStore = await cookies();
-    const storeId = cookieStore.get(ACTIVE_STORE_COOKIE)?.value;
+    const body = await request.json();
+    const parsed = recipientSchema.safeParse(body);
 
-    if (!storeId) {
+    if (!parsed.success) {
       return NextResponse.json(
-        { error: "Select a store first." },
+        { error: "A valid store ID is required." },
         { status: 400 },
       );
     }
+
+    const { storeId } = parsed.data;
 
     const store = await db.store.findFirst({
       where: {
@@ -36,11 +39,34 @@ export async function POST() {
       },
       select: {
         id: true,
+        approvalStatus: true,
+        isActive: true,
         settlementAccount: true,
       },
     });
 
-    if (!store || !store.settlementAccount) {
+    if (!store) {
+      return NextResponse.json(
+        { error: "Store not found or access denied." },
+        { status: 404 },
+      );
+    }
+
+    const canConfigureSettlement =
+      store.approvalStatus === "PENDING_REVIEW" ||
+      (store.approvalStatus === "APPROVED" && store.isActive);
+
+    if (!canConfigureSettlement) {
+      return NextResponse.json(
+        {
+          error:
+            "Settlement recipient setup is only available for stores awaiting review or approved active stores.",
+        },
+        { status: 403 },
+      );
+    }
+
+    if (!store.settlementAccount) {
       return NextResponse.json(
         { error: "No settlement account found." },
         { status: 404 },
@@ -49,19 +75,18 @@ export async function POST() {
 
     const account = store.settlementAccount;
 
+    if (account.status === "ACTIVE" && account.paystackRecipientCode) {
+      return NextResponse.json({
+        success: true,
+        message: "Paystack recipient is already configured.",
+      });
+    }
+
     if (!account.verifiedAt) {
       return NextResponse.json(
         { error: "Verify the wallet number before proceeding." },
         { status: 400 },
       );
-    }
-
-    if (account.status === "ACTIVE" && account.paystackRecipientCode) {
-      return NextResponse.json({
-        success: true,
-        message: "Paystack recipient is already configured.",
-        recipientCode: account.paystackRecipientCode,
-      });
     }
 
     if (account.status !== "PENDING") {
@@ -89,6 +114,13 @@ export async function POST() {
     const updated = await db.storeSettlementAccount.updateMany({
       where: {
         id: account.id,
+        store: {
+          sellerId: access.sellerId,
+          OR: [
+            { approvalStatus: "PENDING_REVIEW" },
+            { approvalStatus: "APPROVED", isActive: true },
+          ],
+        },
         status: "PENDING",
         verifiedAt: { not: null },
       },
@@ -101,7 +133,8 @@ export async function POST() {
     if (updated.count !== 1) {
       return NextResponse.json(
         {
-          error: "Recipient was created, but the account changed during setup. Retry to synchronize it.",
+          error:
+            "Recipient was created, but the account or store status changed during setup. Please retry or contact support.",
         },
         { status: 409 },
       );
@@ -110,7 +143,6 @@ export async function POST() {
     return NextResponse.json({
       success: true,
       message: "Settlement wallet successfully connected to Paystack.",
-      recipientCode: recipient.recipientCode,
     });
   } catch (error) {
     console.error("Paystack recipient setup error:", error);

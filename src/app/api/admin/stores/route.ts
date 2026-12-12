@@ -16,7 +16,7 @@ const StoreReviewSchema = z.object({
 class StoreReviewError extends Error {
   constructor(
     message: string,
-    public statusCode: number
+    public statusCode: number,
   ) {
     super(message);
     this.name = "StoreReviewError";
@@ -52,29 +52,51 @@ export async function GET() {
             },
           },
         },
+        settlementAccount: {
+          select: {
+            status: true,
+            verifiedAt: true,
+            paystackRecipientCode: true,
+          },
+        },
       },
       orderBy: {
         submittedAt: "desc",
       },
     });
 
+    const safeStores = stores.map(
+      ({ settlementAccount, ...store }) => ({
+        ...store,
+        settlementAccount: settlementAccount
+          ? {
+              status: settlementAccount.status,
+              verifiedAt: settlementAccount.verifiedAt,
+              recipientConfigured: Boolean(
+                settlementAccount.paystackRecipientCode,
+              ),
+            }
+          : null,
+      }),
+    );
+
     return NextResponse.json(
       {
-        stores,
-        count: stores.length,
+        stores: safeStores,
+        count: safeStores.length,
       },
       {
         headers: {
           "Cache-Control": "no-store, private",
         },
-      }
+      },
     );
   } catch (error) {
     console.error("Fetch store applications error:", error);
 
     return NextResponse.json(
       { error: "Failed to fetch store applications." },
-      { status: 500 }
+      { status: 500 },
     );
   }
 }
@@ -90,7 +112,7 @@ export async function POST(req: Request) {
         {
           error: "Only SUPER_ADMIN can approve or reject additional stores.",
         },
-        { status: 403 }
+        { status: 403 },
       );
     }
 
@@ -102,7 +124,7 @@ export async function POST(req: Request) {
           error: "Invalid store review data.",
           details: validation.error.flatten(),
         },
-        { status: 400 }
+        { status: 400 },
       );
     }
 
@@ -111,7 +133,7 @@ export async function POST(req: Request) {
     if (action === "REJECT" && !reason) {
       return NextResponse.json(
         { error: "A rejection reason is required." },
-        { status: 400 }
+        { status: 400 },
       );
     }
 
@@ -136,6 +158,13 @@ export async function POST(req: Request) {
                 },
               },
             },
+            settlementAccount: {
+              select: {
+                status: true,
+                verifiedAt: true,
+                paystackRecipientCode: true,
+              },
+            },
           },
         });
 
@@ -146,7 +175,7 @@ export async function POST(req: Request) {
         if (store.approvalStatus !== "PENDING_REVIEW") {
           throw new StoreReviewError(
             "This store has already been reviewed.",
-            409
+            409,
           );
         }
 
@@ -157,7 +186,21 @@ export async function POST(req: Request) {
           ) {
             throw new StoreReviewError(
               "The seller must be active and verified before this store can be approved.",
-              409
+              409,
+            );
+          }
+
+          const account = store.settlementAccount;
+
+          if (
+            !account ||
+            account.status !== "ACTIVE" ||
+            !account.verifiedAt ||
+            !account.paystackRecipientCode
+          ) {
+            throw new StoreReviewError(
+              "The store must have a verified and active Paystack settlement account before approval.",
+              409,
             );
           }
         }
@@ -186,7 +229,7 @@ export async function POST(req: Request) {
         if (updated.count !== 1) {
           throw new StoreReviewError(
             "This store was modified or reviewed concurrently. Refresh and try again.",
-            409
+            409,
           );
         }
 
@@ -203,7 +246,7 @@ export async function POST(req: Request) {
       },
       {
         isolationLevel: "Serializable",
-      }
+      },
     );
 
     await logAudit({
@@ -235,7 +278,7 @@ export async function POST(req: Request) {
     if (error instanceof StoreReviewError) {
       return NextResponse.json(
         { error: error.message },
-        { status: error.statusCode }
+        { status: error.statusCode },
       );
     }
 
@@ -250,7 +293,7 @@ export async function POST(req: Request) {
           error:
             "The store was modified concurrently. Refresh and try again.",
         },
-        { status: 409 }
+        { status: 409 },
       );
     }
 
@@ -258,7 +301,7 @@ export async function POST(req: Request) {
 
     return NextResponse.json(
       { error: "Failed to process store review." },
-      { status: 500 }
+      { status: 500 },
     );
   }
 }

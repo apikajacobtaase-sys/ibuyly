@@ -299,6 +299,7 @@ model Payout {
   paymentDetails Json?         @map("payment_details")
   processedAt    DateTime?     @map("processed_at")
   processedBy    String?       @map("processed_by")
+  paidAt         DateTime?     @map("paid_at")
   notes          String?
   createdAt      DateTime      @default(now()) @map("created_at")
   updatedAt      DateTime      @updatedAt @map("updated_at")
@@ -320,6 +321,7 @@ model Category {
   updatedAt             DateTime               @updatedAt
   parent                Category?              @relation("CategoryHierarchy", fields: [parentId], references: [id])
   children              Category[]             @relation("CategoryHierarchy")
+  slug                  String                 @unique
   products              Product[]
   conciergeInteractions ConciergeInteraction[]
 
@@ -376,7 +378,7 @@ model ProductVariant {
   price             Decimal       @db.Decimal(10, 2)
   compareAtPrice    Decimal?      @map("compare_at_price") @db.Decimal(10, 2)
   costPrice         Decimal?      @map("cost_price") @db.Decimal(10, 2)
-  stockQuantity     Int           @default(0)
+  stockQuantity     Int           @default(0) @map("stock_quantity")
   lowStockThreshold Int           @default(5) @map("low_stock_threshold")
   attributes        Json?
   isActive          Boolean       @default(true) @map("is_active")
@@ -1580,11 +1582,31 @@ model StoreSettlementVerification {
   lastSentAt             DateTime           @default(now()) @map("last_sent_at")
   createdAt              DateTime           @default(now()) @map("created_at")
   updatedAt              DateTime           @updatedAt @map("updated_at")
+  smsMessageId           String?            @unique @map("sms_message_id")
+  smsStatus              String             @default("PENDING") @map("sms_status")
+  smsStatusUpdatedAt     DateTime?          @map("sms_status_updated_at")
+  smsProviderError       String?            @map("sms_provider_error")
+  emailAddress         String?   @map("email_address")
+  emailMessageId       String?   @unique @map("email_message_id")
+  emailStatus          String    @default("PENDING") @map("email_status")
+  emailStatusUpdatedAt DateTime? @map("email_status_updated_at")
+  emailProviderError   String?   @map("email_provider_error")
 
   store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
 
   @@index([expiresAt])
   @@map("store_settlement_verifications")
+}
+
+model ArkeselSmsWebhookEvent {
+  id           String   @id @default(cuid())
+  webhookId    String   @unique @map("webhook_id")
+  smsMessageId String   @map("sms_message_id")
+  status       String
+  receivedAt   DateTime @default(now()) @map("received_at")
+
+  @@index([smsMessageId])
+  @@map("arkesel_sms_webhook_events")
 }
 
 model SellerApplicationReview {

@@ -1,4 +1,4 @@
-  import { withAuth } from "next-auth/middleware";
+import { withAuth } from "next-auth/middleware";
 import { NextResponse } from "next/server";
 
 const protectedRoutes = [
@@ -17,6 +17,8 @@ const protectedApiRoutes = [
   "/api/delivery-personnel",
 ];
 
+const arkeselWebhookPath = "/api/webhooks/arkesel/sms";
+
 const maintenanceExemptPaths = [
   "/maintenance",
   "/login",
@@ -24,6 +26,7 @@ const maintenanceExemptPaths = [
   "/auth",
   "/api/auth",
   "/api/webhooks/paystack",
+  arkeselWebhookPath,
   "/api/payments/verify",
   "/api/maintenance-status",
 ];
@@ -65,6 +68,8 @@ export default withAuth(
       maintenanceExemptPaths
     );
 
+    // External payment and SMS delivery callbacks must remain
+    // reachable even when marketplace maintenance is enabled.
     if (!isMaintenanceExempt && !canBypassMaintenance) {
       try {
         const statusUrl = new URL("/api/maintenance-status", req.url);
@@ -119,6 +124,7 @@ export default withAuth(
       "/api/locations",
       "/api/delivery",
       "/api/webhooks/paystack",
+      arkeselWebhookPath,
       "/api/maintenance-status",
     ];
 

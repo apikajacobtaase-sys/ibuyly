@@ -1,3 +1,4 @@
+
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { z } from "zod";
@@ -16,11 +17,13 @@ import {
 } from "@/lib/cod/otp";
 
 import { encryptSettlementAccount } from "@/lib/settlements/encryption";
-import { sendArkeselSms } from "@/lib/arkesel";
+import { sendBmsOtpSms } from "@/lib/mnotify";
+import { sendEmail } from "@/lib/email";
 
 export const runtime = "nodejs";
 
 const accountSchema = z.object({
+  storeId: z.string().min(1).max(100).optional(),
   provider: z.enum(["MTN", "TELECEL"]),
   accountName: z.string().trim().min(2).max(100),
   accountNumber: z.string().trim().min(10).max(15),
@@ -47,7 +50,16 @@ function normalizeGhanaPhone(value: string): string | null {
   return normalized;
 }
 
-export async function GET() {
+async function resolveStoreId(
+  suppliedStoreId?: string,
+): Promise<string | undefined> {
+  if (suppliedStoreId) return suppliedStoreId;
+
+  const cookieStore = await cookies();
+  return cookieStore.get(ACTIVE_STORE_COOKIE)?.value;
+}
+
+export async function GET(request: Request) {
   try {
     const access = await authorizeSellerOwner();
 
@@ -55,12 +67,14 @@ export async function GET() {
       return access.response;
     }
 
-    const cookieStore = await cookies();
-    const storeId = cookieStore.get(ACTIVE_STORE_COOKIE)?.value;
+    const { searchParams } = new URL(request.url);
+    const suppliedStoreId = searchParams.get("storeId") ?? undefined;
+
+    const storeId = await resolveStoreId(suppliedStoreId);
 
     if (!storeId) {
       return NextResponse.json(
-        { error: "Select a store first." },
+        { error: "A store must be selected." },
         { status: 400 },
       );
     }
@@ -118,15 +132,14 @@ export async function POST(request: Request) {
       return access.response;
     }
 
-    const cookieStore = await cookies();
-    const storeId = cookieStore.get(ACTIVE_STORE_COOKIE)?.value;
+    // Retrieve the authenticated seller owner's registered email.
+    // Never accept the email address from the client.
+    const owner = await db.user.findUnique({
+      where: { id: access.userId },
+      select: { email: true },
+    });
 
-    if (!storeId) {
-      return NextResponse.json(
-        { error: "Select a store first." },
-        { status: 400 },
-      );
-    }
+    const ownerEmail = owner?.email?.trim() || null;
 
     const body = await request.json();
     const parsed = accountSchema.safeParse(body);
@@ -137,6 +150,15 @@ export async function POST(request: Request) {
           error: "Invalid settlement account details.",
           details: parsed.error.flatten(),
         },
+        { status: 400 },
+      );
+    }
+
+    const storeId = await resolveStoreId(parsed.data.storeId);
+
+    if (!storeId) {
+      return NextResponse.json(
+        { error: "A store must be selected." },
         { status: 400 },
       );
     }
@@ -174,6 +196,8 @@ export async function POST(request: Request) {
       },
       select: {
         id: true,
+        approvalStatus: true,
+        isActive: true,
         settlementAccount: {
           select: {
             id: true,
@@ -187,6 +211,20 @@ export async function POST(request: Request) {
       return NextResponse.json(
         { error: "Store not found or access denied." },
         { status: 404 },
+      );
+    }
+
+    const canConfigureSettlement =
+      store.approvalStatus === "PENDING_REVIEW" ||
+      (store.approvalStatus === "APPROVED" && store.isActive);
+
+    if (!canConfigureSettlement) {
+      return NextResponse.json(
+        {
+          error:
+            "Settlement account setup is only available for stores awaiting review or approved active stores.",
+        },
+        { status: 403 },
       );
     }
 
@@ -217,7 +255,8 @@ export async function POST(request: Request) {
     ) {
       return NextResponse.json(
         {
-          error: "Maximum OTP resends reached. Try again after the current verification expires.",
+          error:
+            "Maximum OTP resends reached. Try again after the current verification expires.",
         },
         { status: 429 },
       );
@@ -249,6 +288,11 @@ export async function POST(request: Request) {
         attempts: 0,
         resendCount: 0,
         lastSentAt: new Date(),
+
+        smsStatus: "PENDING",
+
+        emailAddress: ownerEmail,
+        emailStatus: "PENDING",
       },
       update: {
         provider,
@@ -263,30 +307,102 @@ export async function POST(request: Request) {
           increment: 1,
         },
         lastSentAt: new Date(),
+
+        smsMessageId: null,
+        smsStatus: "PENDING",
+        smsStatusUpdatedAt: null,
+        smsProviderError: null,
+
+        emailAddress: ownerEmail,
+        emailMessageId: null,
+        emailStatus: "PENDING",
+        emailStatusUpdatedAt: null,
+        emailProviderError: null,
       },
     });
 
-    const smsResult = await sendArkeselSms(
-      phoneNumber,
-      `Your iBUY settlement account verification code is ${otp}. It expires in ${OTP_EXPIRY_MINUTES} minutes. Do not share this code.`,
-    );
+    // Send the same OTP through SMS and email independently.
+    const [smsResult, emailResult] = await Promise.all([
+      sendBmsOtpSms(
+        phoneNumber,
+        `Your iBUY settlement account verification code is ${otp}. It expires in ${OTP_EXPIRY_MINUTES} minutes. Do not share this code.`,
+      ).catch((error) => ({
+        success: false as const,
+        error:
+          error instanceof Error
+            ? error.message
+            : "BMS SMS submission failed.",
+      })),
 
-    if (!smsResult.success) {
-      await db.storeSettlementVerification.deleteMany({
-        where: {
-          storeId,
-          otpHash,
-        },
-      });
+      ownerEmail
+        ? sendEmail({
+            to: ownerEmail,
+            subject: "iBUY Settlement Account Verification",
+            html: `
+              <div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:24px;color:#222">
+                <h2>Verify your settlement account</h2>
+                <p>Your iBUY settlement account verification code is:</p>
+                <div style="font-size:32px;font-weight:bold;letter-spacing:8px;padding:16px;background:#f5f5f5;text-align:center">
+                  ${otp}
+                </div>
+                <p>This code expires in ${OTP_EXPIRY_MINUTES} minutes.</p>
+                <p>Do not share this code with anyone.</p>
+                <p>iBUY Africa</p>
+              </div>
+            `,
+          }).catch((error) => ({
+            success: false as const,
+            error:
+              error instanceof Error
+                ? error.message
+                : "Email submission failed.",
+          }))
+        : Promise.resolve({
+            success: false as const,
+            error: "Seller owner's registered email address is unavailable.",
+          }),
+    ]);
 
-      console.error(
-        "Settlement OTP delivery failed:",
-        smsResult.error,
-      );
+    const smsAccepted =
+      smsResult.success &&
+      "messageId" in smsResult &&
+      !!smsResult.messageId;
 
+    const emailAccepted =
+      emailResult.success &&
+      "id" in emailResult &&
+      !!emailResult.id;
+
+    // Save delivery results independently.
+    await db.storeSettlementVerification.updateMany({
+      where: {
+        storeId,
+        otpHash,
+      },
+      data: {
+        smsMessageId: smsAccepted ? smsResult.messageId : null,
+        smsStatus: smsAccepted ? "SUBMITTED" : "FAILED",
+        smsStatusUpdatedAt: new Date(),
+        smsProviderError: smsAccepted
+          ? null
+          : smsResult.error || "BMS SMS submission failed.",
+
+        emailAddress: ownerEmail,
+        emailMessageId: emailAccepted ? emailResult.id : null,
+        emailStatus: emailAccepted ? "SUBMITTED" : "FAILED",
+        emailStatusUpdatedAt: new Date(),
+        emailProviderError: emailAccepted
+          ? null
+          : emailResult.error || "Email submission failed.",
+      },
+    });
+
+    // The OTP remains valid if either channel accepted it.
+    if (!smsAccepted && !emailAccepted) {
       return NextResponse.json(
         {
-          error: "Unable to send verification code. Please try again.",
+          error:
+            "Unable to deliver the verification code through SMS or email. Please try again later.",
         },
         { status: 502 },
       );
@@ -295,7 +411,11 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         success: true,
-        message: "Verification code sent successfully.",
+        message: "Verification code submitted successfully.",
+        delivery: {
+          sms: smsAccepted ? "SUBMITTED" : "FAILED",
+          email: emailAccepted ? "SUBMITTED" : "FAILED",
+        },
         expiresInMinutes: OTP_EXPIRY_MINUTES,
         destination: `*******${last4}`,
       },
