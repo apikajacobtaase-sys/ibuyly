@@ -723,12 +723,17 @@ export default function SellerStoreSwitcher() {
         </div>
       )}
 
-      {/* Store applications */}
+            {/* Store applications */}
       {pendingStores.length > 0 && (
-        <div className="mt-4 space-y-3 border-t border-gray-100 pt-4">
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-gray-500">
-            Store applications
-          </h3>
+        <details className="mt-4 border-t border-gray-100 pt-4">
+          <summary className="flex cursor-pointer list-none items-center justify-between rounded-lg px-2 py-3 text-sm font-semibold text-gray-700 hover:bg-gray-50">
+            <span>Store Applications</span>
+            <span className="text-xs font-medium text-gray-400">
+              {pendingStores.length} pending
+            </span>
+          </summary>
+
+          <div className="mt-3 space-y-3">
 
           {pendingStores.map((store) => {
             const pending =
@@ -807,15 +812,22 @@ export default function SellerStoreSwitcher() {
               </div>
             );
           })}
-        </div>
+              </div>
+        </details>
       )}
 
       {/* Approved store settlement accounts */}
+           {/* Approved store settlement accounts */}
       {isOwner && settlementStores.length > 0 && (
-        <div className="mt-4 space-y-3 border-t border-gray-100 pt-4">
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-gray-500">
-            Settlement accounts
-          </h3>
+        <details className="mt-4 border-t border-gray-100 pt-4">
+          <summary className="flex cursor-pointer list-none items-center justify-between rounded-lg px-2 py-3 text-sm font-semibold text-gray-700 hover:bg-gray-50">
+            <span>Settlement Accounts</span>
+            <span className="text-xs font-medium text-gray-400">
+              {settlementStores.length} stores
+            </span>
+          </summary>
+
+          <div className="mt-3 space-y-3">
 
           {settlementStores.map((store) => {
             const settlementReady =
@@ -889,9 +901,9 @@ export default function SellerStoreSwitcher() {
               </div>
             );
           })}
-        </div>
+              </div>
+        </details>
       )}
-
       {/* Create store form */}
       {showCreateForm && canCreateStore && (
         <form
