@@ -1,4 +1,4 @@
- import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => {
   const tx = {
@@ -292,7 +292,11 @@ describe("Multi-store checkout security", () => {
             create: [
               expect.objectContaining({
                 sellerId: "seller-1",
-                storeId: "store-1",
+                store: {
+                  connect: {
+                    id: "store-1",
+                  },
+                },
                 offer: {
                   connect: {
                     id: "offer-1",

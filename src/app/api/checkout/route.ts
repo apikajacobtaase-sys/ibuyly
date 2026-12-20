@@ -746,8 +746,8 @@ export async function POST(req: Request) {
                     itemDiscountCents.get(item.id) ?? 0
                   ),
                   sellerId: offer.sellerId,
-                  storeId: offer.storeId,
-                  offer: { connect: { id: offer.id } },
+store: { connect: { id: offer.storeId } },
+offer: { connect: { id: offer.id } },
                   ...(pricing.flashDealId
                     ? {
                         flashDeal: {
