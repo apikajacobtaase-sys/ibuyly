@@ -31,6 +31,9 @@ interface OrderItem {
   sellerId: string | null;
   sellerName: string;
   offerId?: string | null; // ✅ Ensure this is present for Reorder
+  isReorderable: boolean;
+currentPrice: number;
+currentStock: number;
 }
 interface Order {
   id: string;
@@ -94,30 +97,70 @@ export default function OrderDetailPage() {
 
 const handleReorder = async () => {
   if (!order) return;
-  
+
   const { addItem } = useCartStore.getState();
-  
+
+  const added: string[] = [];
+  const unavailable: string[] = [];
+  const failed: string[] = [];
+
   for (const item of order.items) {
-    // ✅ FIX: We need the offerId for reorder. 
-    // If your API doesn't send it, you might need to fetch it or skip items without it.
-    // For now, we'll use a placeholder or check if it exists in the item object.
-    
-    await addItem({
-      productId: item.productId || "unknown",
-      variantId: item.variantId || "unknown",
-      offerId: item.offerId || null, // ⚠️ IMPORTANT: Ensure your API sends 'offerId' in the item
+    if (
+      !item.isReorderable ||
+      !item.productId ||
+      !item.variantId ||
+      !item.offerId ||
+      !item.sellerId ||
+      item.currentStock < 1
+    ) {
+      unavailable.push(item.title);
+      continue;
+    }
+
+    const success = await addItem({
+      productId: item.productId,
+      variantId: item.variantId,
+      offerId: item.offerId,
       title: item.title,
-      price: item.price,
-      quantity: item.quantity,
+      price: item.currentPrice,
+      quantity: Math.min(item.quantity, item.currentStock),
       imageUrl: item.imageUrl,
-      stockQuantity: 999,
-      sellerId: item.sellerId || "unknown",
+      slug: item.slug || undefined,
+      stockQuantity: item.currentStock,
+      sellerId: item.sellerId,
       sellerName: item.sellerName,
+      originalPrice: null,
+      flashDealId: null,
+      dealEndsAt: null,
     });
+
+    if (success) {
+      added.push(item.title);
+    } else {
+      failed.push(item.title);
+    }
   }
 
-  alert(`✅ Added ${order.items.length} item(s) to your cart!`);
-  router.push("/cart");
+  if (added.length > 0) {
+    alert(
+      `Successfully added ${added.length} item(s) to your cart.` +
+      (unavailable.length
+        ? `\n\nUnavailable: ${unavailable.join(", ")}`
+        : "") +
+      (failed.length
+        ? `\n\nCould not add: ${failed.join(", ")}`
+        : "")
+    );
+
+    router.push("/cart");
+    return;
+  }
+
+  alert(
+    unavailable.length || failed.length
+      ? "None of the items could be added. Their offers may no longer be available."
+      : "There are no items to reorder."
+  );
 };
 
   const getStatusColor = (status: string) => {

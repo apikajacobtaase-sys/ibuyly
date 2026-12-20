@@ -615,5 +615,8 @@ export async function confirmSuccessfulPayment({
     }
 
     return { claimed: true, orderId: order.id };
+   }, {
+    maxWait: 10000,
+    timeout: 30000,
   });
 }

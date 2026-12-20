@@ -532,7 +532,9 @@ useEffect(() => {
                 </div>
               ) : recommendedProducts.length > 0 ? (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  {recommendedProducts.map((product) => (
+                  {Array.from(
+  new Map(recommendedProducts.map((product) => [product.id, product])).values()
+).map((product) => (
                     <Link
                       key={product.id}
                       href={`/products/${product.slug}`}

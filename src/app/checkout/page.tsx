@@ -168,23 +168,32 @@ export default function CheckoutPage() {
     try {
       const cartItemIds = selectedCartItems.map((item) => item.id);
 
-      const res = await fetch("/api/checkout", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          cartItemIds,
-          paymentMethod,
-          discountCode: appliedDiscount?.code,
-          localityId: addressData.localityId,
-          address: {
-            recipientName: addressData.recipientName,
-            phone: addressData.phone,
-            landmark: addressData.landmark,
-            street: addressData.street,
-            instructions: addressData.instructions,
-          },
-        }),
-      });
+     const checkoutPayload = {
+  cartItemIds,
+  paymentMethod,
+  discountCode: appliedDiscount?.code,
+  localityId: addressData.localityId,
+
+  ...(addressData.addressId
+    ? {
+        addressId: addressData.addressId,
+      }
+    : {
+        address: {
+          recipientName: addressData.recipientName,
+          phone: addressData.phone,
+          landmark: addressData.landmark,
+          street: addressData.street,
+          instructions: addressData.instructions,
+        },
+      }),
+};
+
+const res = await fetch("/api/checkout", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(checkoutPayload),
+});
 
       const data = await res.json();
 

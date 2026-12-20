@@ -25,6 +25,7 @@ const checkoutSchema = z
         "Duplicate cart items are not allowed."
       ),
     localityId: z.string().min(1, "Delivery locality is required."),
+    addressId: z.string().min(1).optional(),
     discountCode: z.string().trim().min(1).max(80).optional(),
     paymentMethod: z.enum(["PAYSTACK", "COD"]).default("PAYSTACK"),
     address: z
@@ -36,9 +37,16 @@ const checkoutSchema = z
         street: z.string().trim().min(1).max(500),
         instructions: z.string().trim().max(1000).optional(),
       })
-      .strict(),
+      .strict()
+      .optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (data) => Boolean(data.addressId || data.address),
+    {
+      message: "Select a saved address or provide a delivery address.",
+    }
+  );
 
 function toCents(value: unknown): number {
   const amount = Number(value);
@@ -373,8 +381,54 @@ export async function POST(req: Request) {
       );
     }
 
-    const zone = zoneLocality.deliveryZone;
 
+  
+        const zone = zoneLocality.deliveryZone;
+
+    const savedAddress = input.addressId
+      ? await db.address.findFirst({
+          where: {
+            id: input.addressId,
+            userId,
+            localityId: input.localityId,
+          },
+          select: {
+            id: true,
+            recipientName: true,
+            phone: true,
+            landmark: true,
+            street: true,
+            houseNumber: true,
+            deliveryInstructions: true,
+          },
+        })
+      : null;
+
+    if (input.addressId && !savedAddress) {
+      throw new CheckoutError(
+        "The selected delivery address is invalid. Please select another address.",
+        400
+      );
+    }
+
+    const deliveryAddress = savedAddress
+      ? {
+          recipientName: savedAddress.recipientName,
+          phone: savedAddress.phone,
+          landmark: savedAddress.landmark ?? "",
+          street: [savedAddress.houseNumber, savedAddress.street]
+            .filter(Boolean)
+            .join(", "),
+          instructions: savedAddress.deliveryInstructions ?? "",
+        }
+      : input.address;
+
+    if (!deliveryAddress) {
+      throw new CheckoutError(
+        "A delivery address is required.",
+        400
+      );
+    }
     if (paymentMethod === "COD" && !zone.codEnabled) {
       throw new CheckoutError(
         "Cash on Delivery is unavailable at this location.",
@@ -710,14 +764,15 @@ export async function POST(req: Request) {
             status: "PENDING",
             discountCodeId: discount?.id ?? null,
             discountAmount,
-            deliveryRecipient: input.address.recipientName,
-            deliveryPhone: input.address.phone,
-            deliveryFee,
-            deliveryRegion: zoneLocality.locality.district.region.name,
-            deliveryDistrict: zoneLocality.locality.district.name,
-            deliveryLocality: zoneLocality.locality.name,
-            deliveryLandmark: input.address.landmark || null,
-            deliveryStreet: input.address.street,
+           deliveryRecipient: deliveryAddress.recipientName,
+deliveryPhone: deliveryAddress.phone,
+deliveryFee,
+deliveryRegion: zoneLocality.locality.district.region.name,
+deliveryDistrict: zoneLocality.locality.district.name,
+deliveryLocality: zoneLocality.locality.name,
+deliveryLandmark: deliveryAddress.landmark || null,
+deliveryStreet: deliveryAddress.street,
+shippingAddressId: savedAddress?.id ?? null,
 
             payment: {
               create: {

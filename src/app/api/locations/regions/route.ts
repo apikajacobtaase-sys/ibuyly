@@ -7,10 +7,11 @@ export async function GET() {
   where: {
     isActive: true,
   },
-  select: {
-    id: true,
-    name: true,
-  },
+ select: {
+  id: true,
+  name: true,
+  countryId: true,
+},
   orderBy: {
     name: "asc",
   },

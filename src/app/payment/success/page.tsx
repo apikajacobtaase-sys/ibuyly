@@ -1,7 +1,6 @@
  // src/app/payment/success/page.tsx
 "use client";
-
-import { useEffect, useState, Suspense } from "react";
+import { useEffect, useState, useRef, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import { CheckCircle, XCircle, Loader2, AlertTriangle } from "lucide-react";
 import Link from "next/link";
@@ -9,6 +8,7 @@ import Link from "next/link";
 function SuccessContent() {
   const searchParams = useSearchParams();
   const reference = searchParams.get("reference");
+  const verificationStarted = useRef(false);
   
   const [status, setStatus] = useState<"loading" | "success" | "failed">("loading");
   const [message, setMessage] = useState("");
@@ -16,6 +16,8 @@ function SuccessContent() {
 
   useEffect(() => {
     if (!reference) {
+      if (verificationStarted.current) return;
+verificationStarted.current = true;
       setStatus("failed");
       setMessage("No payment reference found in the URL.");
       return;
@@ -24,7 +26,7 @@ function SuccessContent() {
     const verifyPayment = async () => {
       // ✅ FIX: Add a timeout to prevent infinite loading
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 15000); // 15 seconds
+     const timeoutId = setTimeout(() => controller.abort(), 45000);
 
       try {
         const res = await fetch("/api/payments/verify", {

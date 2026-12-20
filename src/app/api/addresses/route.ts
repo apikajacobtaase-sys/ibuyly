@@ -152,3 +152,65 @@ if (
     );
   }
 }
+
+
+export async function GET() {
+  try {
+    const session = await getServerSession(authOptions);
+
+    if (!session?.user?.id) {
+      return NextResponse.json(
+        { error: "Please sign in to view your saved addresses." },
+        { status: 401 }
+      );
+    }
+
+    const addresses = await db.address.findMany({
+      where: {
+        userId: session.user.id,
+      },
+      include: {
+        country: {
+          select: {
+            id: true,
+            name: true,
+          },
+        },
+        region: {
+          select: {
+            id: true,
+            name: true,
+          },
+        },
+        district: {
+          select: {
+            id: true,
+            name: true,
+          },
+        },
+        locality: {
+          select: {
+            id: true,
+            name: true,
+          },
+        },
+      },
+      orderBy: [
+        { isDefault: "desc" },
+        { updatedAt: "desc" },
+      ],
+    });
+
+    return NextResponse.json({
+      success: true,
+      addresses,
+    });
+  } catch (error) {
+    console.error("Fetch saved addresses error:", error);
+
+    return NextResponse.json(
+      { error: "Could not retrieve your saved addresses." },
+      { status: 500 }
+    );
+  }
+}
