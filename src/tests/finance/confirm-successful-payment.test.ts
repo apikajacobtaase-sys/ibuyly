@@ -17,7 +17,7 @@ function decimal(value: number) {
   return new Prisma.Decimal(value);
 }
 
-function createCurrentItem() {
+function createCurrentItem(productSellerId: string | null = sellerId) {
   return {
     id: "item-1",
     offerId: "offer-1",
@@ -56,7 +56,7 @@ function createCurrentItem() {
       isActive: true,
       product: {
         id: "product-1",
-        sellerId,
+        sellerId: productSellerId,
         status: "ACTIVE",
       },
     },
@@ -255,6 +255,30 @@ describe("confirmSuccessfulPayment", () => {
     );
 
     expect(settlementCall.data.idempotencyKey).toBeTruthy();
+  });
+
+  it("confirms current seller-offer checkout when the catalogue product has no assigned seller", async () => {
+    const item = createCurrentItem(null);
+    const order = createOrder(item, 90, 10);
+    const tx = setupTransaction(order);
+
+    const result = await confirmSuccessfulPayment({
+      reference: "SHARED-CATALOGUE-REF-001",
+      verifiedVia: "verify",
+      paystackResponse: {
+        status: "success",
+      },
+    });
+
+    expect(result).toEqual({
+      claimed: true,
+      orderId,
+    });
+
+    expect(tx.payment.updateMany).toHaveBeenCalledTimes(1);
+    expect(tx.order.updateMany).toHaveBeenCalledTimes(1);
+    expect(tx.sellerFinancialRecord.create).toHaveBeenCalled();
+    expect(tx.storeSettlement.create).toHaveBeenCalledTimes(1);
   });
 
   it("confirms legacy checkout without creating financial records or commission", async () => {

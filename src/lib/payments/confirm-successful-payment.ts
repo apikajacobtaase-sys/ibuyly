@@ -1,4 +1,4 @@
- import { randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { db } from "@/lib/db";
 import { Prisma } from "@prisma/client";
 
@@ -226,7 +226,6 @@ export async function confirmSuccessfulPayment({
         // Product and variant eligibility
         item.variant.isActive &&
         item.variant.product.status === "ACTIVE" &&
-        item.variant.product.sellerId === item.sellerId &&
         // Offer eligibility
         offer?.status === "ACTIVE" &&
         // Store eligibility
